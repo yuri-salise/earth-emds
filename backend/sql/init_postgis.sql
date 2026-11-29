@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS country_boundary (
     CONSTRAINT chk_valid_iso_a3 CHECK (iso_a3 <> '-99' AND length(trim(iso_a3)) = 3)
 );
 CREATE INDEX IF NOT EXISTS idx_country_boundary_geom ON country_boundary USING GIST (geom);
+CREATE INDEX IF NOT EXISTS idx_country_boundary_geog ON country_boundary USING GIST ((geom::geography));
 
 CREATE TABLE IF NOT EXISTS country_profile (
     iso_a3 VARCHAR(3) PRIMARY KEY,
@@ -34,13 +35,23 @@ CREATE TABLE IF NOT EXISTS event (
     sources JSONB NOT NULL DEFAULT '[]'::jsonb,
     first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    latest_observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    latest_geom GEOMETRY(Geometry, 4326),
+    latest_magnitude_value DOUBLE PRECISION,
+    latest_magnitude_unit VARCHAR(32),
+    min_lon DOUBLE PRECISION NOT NULL DEFAULT 0,
+    min_lat DOUBLE PRECISION NOT NULL DEFAULT 0,
+    max_lon DOUBLE PRECISION NOT NULL DEFAULT 0,
+    max_lat DOUBLE PRECISION NOT NULL DEFAULT 0,
     news_enriched_on_open BOOLEAN NOT NULL DEFAULT FALSE,
     news_enriched_on_close BOOLEAN NOT NULL DEFAULT FALSE,
     CONSTRAINT chk_event_id_nonempty CHECK (length(trim(id)) > 0),
     CONSTRAINT chk_event_title_nonempty CHECK (length(trim(title)) > 0)
 );
 CREATE INDEX IF NOT EXISTS idx_event_category_status ON event (category, status);
+CREATE INDEX IF NOT EXISTS idx_event_observed_at ON event (latest_observed_at DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_event_last_updated ON event (last_updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_latest_geom ON event USING GIST (latest_geom);
 CREATE INDEX IF NOT EXISTS idx_event_title_trgm ON event USING GIN (title gin_trgm_ops);
 
 CREATE TABLE IF NOT EXISTS observation (
@@ -58,7 +69,7 @@ CREATE INDEX IF NOT EXISTS idx_observation_event_time ON observation (event_id, 
 
 CREATE TABLE IF NOT EXISTS event_country (
     event_id VARCHAR(64) NOT NULL REFERENCES event(id) ON DELETE CASCADE,
-    iso_a3 VARCHAR(3) NOT NULL,
+    iso_a3 VARCHAR(3) NOT NULL REFERENCES country_boundary(iso_a3) ON DELETE CASCADE,
     match_method VARCHAR(32) NOT NULL CHECK (match_method IN ('intersects', 'coastal_proximity')),
     PRIMARY KEY (event_id, iso_a3)
 );
@@ -85,6 +96,7 @@ CREATE TABLE IF NOT EXISTS article_match (
     PRIMARY KEY (event_id, article_url)
 );
 CREATE INDEX IF NOT EXISTS idx_article_match_event_score ON article_match (event_id, score DESC);
+CREATE INDEX IF NOT EXISTS idx_article_match_article_url ON article_match (article_url);
 
 CREATE TABLE IF NOT EXISTS sync_run (
     id BIGSERIAL PRIMARY KEY,

@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     environment: str = Field(default="development")
     frontend_origin: str = Field(default="http://localhost:3000")
     rate_limit_per_minute: int = Field(default=120, ge=10)
+    enable_background_worker: bool = Field(default=True)
 
     @property
     def has_live_newsapi_key(self) -> bool:

@@ -1,6 +1,6 @@
 Project earth_event_disaster_monitor {
   database_type: 'PostgreSQL'
-  Note: 'PostgreSQL + PostGIS Initialization Schema for Earth Event & Disaster Monitor (extensions: postgis, pg_trgm)'
+  Note: 'PostgreSQL 16 + PostGIS 3.4 Schema for Earth Event & Disaster Monitoring System (extensions: postgis, pg_trgm)'
 }
 
 Table country_boundary {
@@ -12,6 +12,7 @@ Table country_boundary {
 
   indexes {
     geom [name: 'idx_country_boundary_geom', type: gist]
+    `geom::geography` [name: 'idx_country_boundary_geog', type: gist]
   }
 }
 
@@ -35,12 +36,22 @@ Table event {
   sources jsonb [not null, default: `[]`]
   first_seen_at timestamptz [not null, default: `NOW()`]
   last_updated_at timestamptz [not null, default: `NOW()`]
+  latest_observed_at timestamptz [not null, default: `NOW()`]
+  latest_geom "geometry(Geometry, 4326)"
+  latest_magnitude_value "double precision"
+  latest_magnitude_unit varchar(32)
+  min_lon "double precision" [not null, default: 0]
+  min_lat "double precision" [not null, default: 0]
+  max_lon "double precision" [not null, default: 0]
+  max_lat "double precision" [not null, default: 0]
   news_enriched_on_open boolean [not null, default: false]
   news_enriched_on_close boolean [not null, default: false]
 
   indexes {
     (category, status) [name: 'idx_event_category_status']
+    (latest_observed_at, id) [name: 'idx_event_observed_at', note: 'latest_observed_at DESC, id ASC']
     last_updated_at [name: 'idx_event_last_updated', note: 'DESC']
+    latest_geom [name: 'idx_event_latest_geom', type: gist]
     title [name: 'idx_event_title_trgm', type: gin, note: 'gin_trgm_ops']
   }
 }
@@ -96,6 +107,7 @@ Table article_match {
   indexes {
     (event_id, article_url) [pk]
     (event_id, score) [name: 'idx_article_match_event_score', note: 'score DESC']
+    article_url [name: 'idx_article_match_article_url']
   }
 }
 
@@ -118,10 +130,6 @@ Table sync_run {
 // ==============================================================================
 Ref: observation.event_id > event.id [delete: cascade]
 Ref: event_country.event_id > event.id [delete: cascade]
+Ref: event_country.iso_a3 > country_boundary.iso_a3 [delete: cascade]
 Ref: article_match.event_id > event.id [delete: cascade]
 Ref: article_match.article_url > article.canonical_url [delete: cascade]
-
-// Logical Relationships (uncomment if you want lines drawn in dbdiagram.io)
-// Ref: country_profile.iso_a3 - country_boundary.iso_a3
-// Ref: event_country.iso_a3 > country_boundary.iso_a3
-// Ref: event_country.iso_a3 > country_profile.iso_a3

@@ -690,7 +690,7 @@ async def fetch_eonet_events(
                     _fetch_eonet_endpoint(
                         client,
                         base_url,
-                        {"status": "closed", "limit": min(settings.eonet_closed_limit, 40)},
+                        {"status": "closed", "limit": settings.eonet_closed_limit},
                     ),
                 )
             else:

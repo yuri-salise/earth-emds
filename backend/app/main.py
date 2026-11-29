@@ -41,10 +41,15 @@ def _parse_bbox(bbox_raw: str | None) -> tuple[float, float, float, float] | Non
 
 def create_app(
     db_instance: Database | None = None,
-    enable_background_worker: bool = True,
+    enable_background_worker: bool | None = None,
 ) -> FastAPI:
     settings = get_settings()
     db = db_instance or Database()
+    run_bg_worker = (
+        settings.enable_background_worker
+        if enable_background_worker is None
+        else enable_background_worker
+    )
 
     @asynccontextmanager
     async def lifespan(app_inst: FastAPI):
@@ -65,7 +70,7 @@ def create_app(
                 except Exception:
                     pass
 
-        if enable_background_worker:
+        if run_bg_worker:
             bg_task = asyncio.create_task(_periodic_sync_loop())
         try:
             yield
