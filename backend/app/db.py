@@ -1154,7 +1154,7 @@ class Database:
                     """
                 )
                 chk = cur.fetchone()
-                if chk and chk["cb_cnt"] >= 200 and chk["ev_cnt"] >= 25 and (
+                if chk and chk["cb_cnt"] >= 50 and chk["ev_cnt"] >= 25 and (
                     bool(os.environ.get("VERCEL")) or chk["recent_syncs"] >= 3
                 ):
                     if chk["latest_sync"]:
