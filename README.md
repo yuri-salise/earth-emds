@@ -53,8 +53,8 @@ flowchart LR
         SYNC["Async Sync Worker\n(10-min EONET poll + on-demand)"]
         SPATIAL["Spatial Resolver\n(Intersects + 100km Coastal)"]
         SCORER["Rule-Based Scorer v1\n(Explainable Evidence)"]
-        DB[("SQLite WAL Engine\n+ PostGIS Schema")]
-        REDIS[("Redis 7 Quota Store\n(In-Memory Fallback)")]
+        DB[("PostGIS 16 Spatial Store\n(SQLite WAL Fallback)")]
+        REDIS[("Redis 7 Cache & Quota\n(In-Memory Fallback)")]
     end
 
     subgraph Frontend["React + TypeScript SPA (:3000)"]
@@ -86,10 +86,10 @@ flowchart LR
 | Layer | Technologies |
 | :--- | :--- |
 | **Frontend** | React 18.3, TypeScript 5.6, Vite 5.4, Custom On-Demand 3D HTML5 Canvas Globe, Web Audio API (`SoundFX`), CSS Custom Properties (`color-scheme: dark`) |
-| **Backend** | Python 3.10+ / 3.11, FastAPI, Uvicorn, Pydantic v2 & `pydantic-settings`, `httpx`, `defusedxml` |
-| **Data & Caching** | SQLite WAL persistent connection engine (`backend/app/db.py`), PostgreSQL 16 + PostGIS 3.4 schema (`backend/sql/init_postgis.sql`), Redis 7 quota store with automatic in-memory fallback |
-| **Testing & QA** | `pytest`, `pytest-asyncio`, Vitest 2.1, React Testing Library, Playwright 1.49 (Chromium E2E) |
-| **Containerization** | Multi-stage non-root Dockerfiles (UID `10001`), Nginx 1.27 Alpine SPA runtime, hardened Docker Compose (`read_only`, `cap_drop: ALL`, isolated bridge networks) |
+| **Backend** | Python 3.10+ / 3.11, FastAPI, Uvicorn, Pydantic v2 & `pydantic-settings`, `psycopg2-binary`, `redis`, `httpx`, `defusedxml` |
+| **Data & Caching** | PostgreSQL 16 + PostGIS 3.4 pooled spatial engine (`backend/sql/init_postgis.sql`) with automatic SQLite WAL fallback (`backend/app/db.py`), Redis 7 TTL response cache + sync state + NewsAPI quota store (`backend/app/cache.py`) |
+| **Testing & QA** | `pytest`, `pytest-asyncio` (43 tests), Vitest 2.1, React Testing Library (12 tests), Playwright 1.49 (3 Chromium E2E specs) |
+| **Containerization** | Multi-stage non-root Dockerfiles (UID `10001` app/web, UID `999` Redis), Nginx 1.27 Alpine SPA runtime, hardened Docker Compose (`read_only`, `cap_drop: ALL`, isolated bridge networks) |
 
 ---
 
@@ -97,7 +97,7 @@ flowchart LR
 
 ### 1. Spatial Country Matching & Macro Demographics
 - All geometries are validated in **WGS 84 `[longitude, latitude]`** (`EPSG:4326`, RFC 7946).
-- Exact ray-casting containment (`intersects`) runs first; offshore points fall back to great-circle haversine distance (`<= 100 km`) with `cos(latitude)`-scaled longitude padding and segment projection so high-latitude coastlines (e.g., Iceland, Alaska, Norway) resolve accurately.
+- In PostGIS mode, exact containment (`ST_Intersects`) runs first against GIST-indexed Natural Earth MultiPolygons, with offshore observations falling back to spheroidal geography `ST_DWithin` (`<= 100 km`); in standalone SQLite mode, equivalent ray-casting containment and `cos(latitude)`-compensated haversine segment projection resolve high-latitude coastlines (e.g., Iceland, Alaska, Norway) identically.
 - Unresolved administrative territories (`iso_a3 = '-99'`) are excluded across boundaries, profiles, and API responses.
 - National population density is computed strictly as `round(population / area_sq_km)` (returning `null` when `area_sq_km <= 0` or missing) and labeled **`National Average (X people/km²)`** to prevent confusion with local hazard-zone exposure.
 
@@ -174,8 +174,9 @@ All secrets stay strictly server-side in `.env` (never committed; see `.env.exam
 | `EONET_POLL_INTERVAL_SECONDS` | `600` | Background polling interval in seconds (default 10 minutes, minimum 30s). |
 | `EONET_CLOSED_LIMIT` | `50` | Maximum recent closed events fetched per sync (`1–500`). |
 | `REST_COUNTRIES_BASE_URL` | `https://restcountries.com/v3.1` | REST Countries v3.1 endpoint (keyless). |
-| `DATABASE_URL` | `sqlite:///earth_emds.db` | Database connection URL (SQLite WAL locally; PostGIS container configured in `docker-compose.yml`). |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis URL for shared NewsAPI quota tracking (falls back automatically to in-memory tracking). |
+| `DATABASE_URL` | `sqlite:///earth_emds.db` | Database URL (`postgresql://...` in Docker Compose for PostGIS 16; automatic SQLite WAL fallback locally). |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis URL for TTL response caching, cross-container sync state, and NewsAPI quota tracking (in-memory fallback). |
+| `CACHE_TTL_SECONDS` | `300` | Redis response cache time-to-live in seconds (invalidated immediately on writes via generation counter). |
 | `FRONTEND_ORIGIN` | `http://localhost:3000` | Allowed CORS origin alongside local dev origins (`localhost`/`127.0.0.1` ports `3000` and `5173`). |
 | `RATE_LIMIT_PER_MINUTE` | `120` | Sliding-window per-IP request ceiling (enforced floor of `30/min`). |
 | `VITE_API_BASE_URL` | `http://127.0.0.1:8000/api/v1` | Frontend build/runtime API base URL. |
@@ -188,7 +189,7 @@ Base path: `/api/v1`
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/health` | Returns service status (`ok`/`degraded`), `cache_freshness`, `last_updated_at`, per-provider latest sync status (`providers`), DB record counts, NewsAPI daily budget snapshot, and `sync_runs`. |
+| `GET` | `/api/v1/health` | Returns service status (`ok`/`degraded`), `cache_freshness`, `last_updated_at`, per-provider latest sync status (`providers`), `database` (`postgis`/`sqlite_wal` + counts), `cache` (`redis` state), `newsapi_budget`, and `sync_runs`. |
 | `GET` | `/api/v1/events` | Paginated, filtered hazard list with countries, observations, `total`, `next_cursor`, `cache_freshness`, and mandatory `disclaimers`. |
 | `GET` | `/api/v1/events/{event_id}` | Full hazard detail including observation history, matched country profiles, and ranked scored articles (`404` if not found). |
 | `GET` | `/api/v1/events/{event_id}/articles` | Ranked rule-based news matches (`algorithm_version: "v1"`) with numerical scores, confidence labels, and `match_reasons`. |
@@ -228,12 +229,12 @@ Additional accessibility measures: paired SVG icons + colorblind-safe badges on 
 
 ## Testing & Verification
 
-### Backend Unit, Contract, Integration & Benchmark Suite (`40 tests`)
+### Backend Unit, Contract, Integration & Benchmark Suite (`43 tests`)
 ```bash
 cd backend
 pytest -v
 ```
-Covers EONET/REST Countries/NewsAPI adapters, high-latitude spatial containment & coastal proximity, category-strict news scoring, URL canonicalization, SQL wildcard escaping, secret isolation, security headers, and a **2,000-event spatial bbox + filter benchmark (`< 2.0s`)**.
+Covers EONET/REST Countries/NewsAPI adapters, live PostGIS `ST_Intersects`/`ST_DWithin`/`ST_MakeEnvelope` + Redis cache/quota persistence, high-latitude spatial containment & coastal proximity, category-strict news scoring, URL canonicalization, SQL wildcard escaping, secret isolation, security headers, and a **2,000-event spatial bbox + filter benchmark (`< 2.0s`)**.
 
 ### Frontend Unit & Component Suite (`12 tests`)
 ```bash
@@ -287,11 +288,12 @@ earth-emds/
 │   │   ├── data/              # ne_admin0_countries.json (Natural Earth Admin 0)
 │   │   ├── services/          # normalizer.py, spatial.py, demographics.py, scorer.py
 │   │   ├── worker/            # Background polling entrypoint (python -m app.worker)
+│   │   ├── cache.py           # Generation-versioned Redis TTL cache & sync state
 │   │   ├── config.py          # Pydantic Settings + mandatory disclaimers
-│   │   ├── db.py              # SQLite WAL engine, chunked queries, live sync pipeline
+│   │   ├── db.py              # Pooled PostGIS 16 + SQLite WAL engine & live sync pipeline
 │   │   └── main.py            # FastAPI app, CORS, rate limiter, /api/v1/* routes
-│   ├── sql/                   # PostgreSQL + PostGIS DDL (init_postgis.sql) & DBML
-│   ├── tests/                 # unit/, contract/, integration/ (40 pytest cases)
+│   ├── sql/                   # PostgreSQL + PostGIS DDL (init_postgis.sql) & DBML (db.dbml)
+│   ├── tests/                 # unit/, contract/, integration/ (43 pytest cases)
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── frontend/
@@ -309,11 +311,12 @@ earth-emds/
 │   ├── nginx.conf
 │   └── package.json
 ├── docs/                      # Local documentation (gitignored)
+│   ├── presentation/          # Defense deck (.pptx), Presenter Guide (.docx), sources
 │   ├── sia/                   # SIA documentation (.md, .pdf, .html, generator)
 │   ├── specs/                 # product.md, implementation.md
-│   ├── system-integration/    # System Integration .docx + figures
+│   ├── system-integration/    # Manuscripts V1 & V2 (.docx, .pdf) + figures
 │   ├── samples/               # Sample documentation photos
-│   └── source/                # Laboratory .docx build scripts
+│   └── source/                # Laboratory & Manuscript .docx/figure build scripts
 ├── docker-compose.yml
 ├── .env.example
 └── README.md
@@ -323,7 +326,7 @@ earth-emds/
 
 ## Project Team
 
-**Bachelor of Science in Information Technology — Systems Integration and Architecture (October 2026)**
+**Bachelor of Science in Information Technology — Systems Integration and Architecture (November 2026)**
 
 - Ethan Campomanes
 - Michaela RJ Kate Endino
