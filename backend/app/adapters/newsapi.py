@@ -1,48 +1,14 @@
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import html
-import os
 import re
 from urllib.parse import quote_plus
 import defusedxml.ElementTree as ET
 import httpx
 
+from app.cache import get_redis_client
 from app.config import get_settings
 from app.services.scorer import score_and_rank_articles
-
-try:
-    import redis as redis_lib
-except ImportError:  # pragma: no cover
-    redis_lib = None
-
-
-_CACHED_REDIS_CLIENT = None
-_REDIS_CHECKED = False
-
-
-def _get_shared_redis(redis_url: str | None):
-    global _CACHED_REDIS_CLIENT, _REDIS_CHECKED
-    if redis_url == "":
-        return None
-    if _REDIS_CHECKED:
-        return _CACHED_REDIS_CLIENT
-    _REDIS_CHECKED = True
-    if redis_lib is not None and redis_url:
-        # Avoid slow Windows DNS timeout when 'redis' container hostname is used outside Docker
-        if "://redis:" in redis_url and not os.path.exists("/.dockerenv"):
-            return None
-        try:
-            client = redis_lib.Redis.from_url(
-                redis_url,
-                socket_connect_timeout=0.15,
-                socket_timeout=0.15,
-                decode_responses=True,
-            )
-            client.ping()
-            _CACHED_REDIS_CLIENT = client
-        except Exception:
-            _CACHED_REDIS_CLIENT = None
-    return _CACHED_REDIS_CLIENT
 
 
 class NewsQuotaTracker:
@@ -52,8 +18,13 @@ class NewsQuotaTracker:
         settings = get_settings()
         self.daily_budget = daily_budget if daily_budget is not None else settings.newsapi_daily_budget
         self._memory_counts: dict[str, int] = {}
-        effective_url = settings.redis_url if redis_url is None else redis_url
-        self._redis = _get_shared_redis(effective_url)
+        self._redis_url = redis_url
+        self._redis = get_redis_client(redis_url)
+
+    def _conn(self):
+        if self._redis is None and self._redis_url != "":
+            self._redis = get_redis_client(self._redis_url)
+        return self._redis
 
     @staticmethod
     def _today_key() -> str:
@@ -62,12 +33,13 @@ class NewsQuotaTracker:
 
     def used_today(self) -> int:
         key = self._today_key()
-        if self._redis is not None:
+        conn = self._conn()
+        if conn is not None:
             try:
-                val = self._redis.get(key)
+                val = conn.get(key)
                 return int(val) if val is not None else 0
             except Exception:
-                pass
+                self._redis = None
         return self._memory_counts.get(key, 0)
 
     def can_consume(self) -> bool:
@@ -75,13 +47,14 @@ class NewsQuotaTracker:
 
     def consume(self, count: int = 1) -> int:
         key = self._today_key()
-        if self._redis is not None:
+        conn = self._conn()
+        if conn is not None:
             try:
-                new_val = int(self._redis.incrby(key, count))
-                self._redis.expire(key, 90000)
+                new_val = int(conn.incrby(key, count))
+                conn.expire(key, 90000)
                 return new_val
             except Exception:
-                pass
+                self._redis = None
         current = self._memory_counts.get(key, 0) + count
         self._memory_counts[key] = current
         return current
@@ -90,12 +63,20 @@ class NewsQuotaTracker:
         return max(0, self.daily_budget - self.used_today())
 
     def snapshot(self) -> dict:
+        conn = self._conn()
+        redis_ok = False
+        if conn is not None:
+            try:
+                conn.ping()
+                redis_ok = True
+            except Exception:
+                self._redis = None
         used = self.used_today()
         return {
             "daily_budget": self.daily_budget,
             "used_today": used,
             "remaining_today": max(0, self.daily_budget - used),
-            "redis_connected": self._redis is not None,
+            "redis_connected": redis_ok,
         }
 
 
