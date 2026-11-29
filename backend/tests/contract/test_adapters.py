@@ -165,7 +165,7 @@ class TestRestCountriesContract:
 class TestNewsApiContractAndBudget:
     @pytest.mark.asyncio
     async def test_newsapi_budget_cap_and_keyless_fallback(self):
-        quota = NewsQuotaTracker(daily_budget=2)
+        quota = NewsQuotaTracker(daily_budget=2, redis_url="")
         assert quota.can_consume() is True
         quota.consume()
         quota.consume()
