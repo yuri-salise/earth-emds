@@ -44,7 +44,10 @@ def get_redis_client(redis_url: str | None = None) -> Any:
             except Exception:
                 _REDIS_CLIENTS.pop(effective, None)
 
-        timeout = 0.5 if os.path.exists("/.dockerenv") else 0.2
+        is_local_probe = any(
+            h in effective for h in ("://redis:", "://localhost", "://127.0.0.1")
+        ) and not os.path.exists("/.dockerenv")
+        timeout = 0.2 if is_local_probe else (0.5 if os.path.exists("/.dockerenv") else 2.5)
         for candidate in _candidate_redis_urls(effective):
             try:
                 client = redis_lib.Redis.from_url(

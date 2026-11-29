@@ -236,14 +236,19 @@ class Database:
             raw_db_url = database_url if database_url is not None else settings.database_url
             in_docker = os.path.exists("/.dockerenv")
             strict_pg = database_url is not None or in_docker
-            pg_dsn = _normalize_pg_dsn(raw_db_url, connect_timeout=5 if strict_pg else 1)
+            is_local_pg = any(
+                h in (raw_db_url or "") for h in ("@db:", "@localhost", "@127.0.0.1")
+            )
+            pg_timeout = 5 if strict_pg else (1 if is_local_pg else 8)
+            pg_dsn = _normalize_pg_dsn(raw_db_url, connect_timeout=pg_timeout)
 
             if pg_dsn is not None:
                 if not strict_pg and "@db:" in pg_dsn:
                     # Outside Docker, avoid slow DNS lookup on container host 'db'; probe 127.0.0.1 instead
                     pg_dsn = pg_dsn.replace("@db:", "@127.0.0.1:", 1)
+                max_conns = 4 if os.environ.get("VERCEL") else 10
                 try:
-                    self._pg_pool = ThreadedConnectionPool(minconn=1, maxconn=10, dsn=pg_dsn)
+                    self._pg_pool = ThreadedConnectionPool(minconn=1, maxconn=max_conns, dsn=pg_dsn)
                     self._is_postgres = True
                 except Exception:
                     if strict_pg:
