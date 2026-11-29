@@ -35,6 +35,7 @@ frontend/test-results/
 Thumbs.db
 .vscode/
 .idea/
+.claude/
 
 # Local documentation (SIA, specs, lab deliverables, samples)
 docs/

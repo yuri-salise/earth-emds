@@ -23,6 +23,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: earthemds-redis
+    user: "999:1000"
     restart: unless-stopped
     command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
     volumes:
@@ -50,6 +51,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-earthemds}:${POSTGRES_PASSWORD:-earthemds_local_dev_password}@db:5432/${POSTGRES_DB:-earthemds}
       REDIS_URL: redis://redis:6379/0
+      ENABLE_BACKGROUND_WORKER: "false"
     ports:
       - "8000:8000"
     depends_on:
@@ -99,6 +101,11 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    healthcheck:
+      test: ["CMD", "python", "-c", "from app.db import Database; db = Database(); assert db._is_postgres and db.cache.connected; db.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   frontend:
     build:
@@ -106,7 +113,6 @@ services:
       dockerfile: Dockerfile
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api/v1}
-        VITE_CESIUM_ION_TOKEN: ${VITE_CESIUM_ION_TOKEN:-}
     container_name: earthemds-frontend
     restart: unless-stopped
     ports:
