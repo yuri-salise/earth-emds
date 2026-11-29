@@ -282,24 +282,6 @@ class Database:
         finally:
             self._pg_pool.putconn(conn, close=bool(conn.closed))
 
-    @contextmanager
-    def _pg_advisory_lock(self, lock_id: int):
-        conn = self._pg_pool.getconn()
-        try:
-            conn.autocommit = True
-            with conn.cursor() as cur:
-                cur.execute("SELECT pg_advisory_lock(%s);", (lock_id,))
-            try:
-                yield
-            finally:
-                if not conn.closed:
-                    with conn.cursor() as cur:
-                        cur.execute("SELECT pg_advisory_unlock(%s);", (lock_id,))
-        finally:
-            if not conn.closed:
-                conn.autocommit = False
-            self._pg_pool.putconn(conn, close=bool(conn.closed))
-
     def _refresh_sync_state_from_redis(self) -> tuple[str, bool]:
         r_sync, r_fb = self.cache.get_sync_state()
         if r_sync:
@@ -323,31 +305,42 @@ class Database:
 
     def init_schema(self) -> None:
         if self._is_postgres:
-            ddl = POSTGIS_SCHEMA_PATH.read_text(encoding="utf-8")
-            with self._pg_advisory_lock(74839201):
+            if os.environ.get("VERCEL"):
                 with self._pg_tx() as cur:
-                    cur.execute(ddl)
-                    # Safe idempotent upgrades for pre-existing pgdata volumes
-                    cur.execute(
-                        """
-                        ALTER TABLE event ADD COLUMN IF NOT EXISTS latest_observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-                        ALTER TABLE event ADD COLUMN IF NOT EXISTS latest_geom GEOMETRY(Geometry, 4326);
-                        ALTER TABLE event ADD COLUMN IF NOT EXISTS latest_magnitude_value DOUBLE PRECISION;
-                        ALTER TABLE event ADD COLUMN IF NOT EXISTS latest_magnitude_unit VARCHAR(32);
-                        ALTER TABLE event ADD COLUMN IF NOT EXISTS min_lon DOUBLE PRECISION NOT NULL DEFAULT 0;
-                        ALTER TABLE event ADD COLUMN IF NOT EXISTS min_lat DOUBLE PRECISION NOT NULL DEFAULT 0;
-                        ALTER TABLE event ADD COLUMN IF NOT EXISTS max_lon DOUBLE PRECISION NOT NULL DEFAULT 0;
-                        ALTER TABLE event ADD COLUMN IF NOT EXISTS max_lat DOUBLE PRECISION NOT NULL DEFAULT 0;
-                        CREATE INDEX IF NOT EXISTS idx_country_boundary_geog ON country_boundary USING GIST ((geom::geography));
-                        CREATE INDEX IF NOT EXISTS idx_event_observed_at ON event (latest_observed_at DESC, id ASC);
-                        CREATE INDEX IF NOT EXISTS idx_event_latest_geom ON event USING GIST (latest_geom);
-                        CREATE INDEX IF NOT EXISTS idx_article_match_article_url ON article_match (article_url);
-                        SELECT PostGIS_Version() AS ver;
-                        """
-                    )
-                    row = cur.fetchone()
-                    if row:
-                        self._postgis_version = str(row["ver"]).split(" ")[0]
+                    cur.execute("SELECT to_regclass('public.sync_run') IS NOT NULL AS ready;")
+                    ready_row = cur.fetchone()
+                    if ready_row and ready_row["ready"]:
+                        cur.execute("SELECT PostGIS_Version() AS ver;")
+                        ver_row = cur.fetchone()
+                        if ver_row:
+                            self._postgis_version = str(ver_row["ver"]).split(" ")[0]
+                        return
+
+            ddl = POSTGIS_SCHEMA_PATH.read_text(encoding="utf-8")
+            with self._pg_tx() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(%s);", (74839201,))
+                cur.execute(ddl)
+                # Safe idempotent upgrades for pre-existing pgdata volumes
+                cur.execute(
+                    """
+                    ALTER TABLE event ADD COLUMN IF NOT EXISTS latest_observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+                    ALTER TABLE event ADD COLUMN IF NOT EXISTS latest_geom GEOMETRY(Geometry, 4326);
+                    ALTER TABLE event ADD COLUMN IF NOT EXISTS latest_magnitude_value DOUBLE PRECISION;
+                    ALTER TABLE event ADD COLUMN IF NOT EXISTS latest_magnitude_unit VARCHAR(32);
+                    ALTER TABLE event ADD COLUMN IF NOT EXISTS min_lon DOUBLE PRECISION NOT NULL DEFAULT 0;
+                    ALTER TABLE event ADD COLUMN IF NOT EXISTS min_lat DOUBLE PRECISION NOT NULL DEFAULT 0;
+                    ALTER TABLE event ADD COLUMN IF NOT EXISTS max_lon DOUBLE PRECISION NOT NULL DEFAULT 0;
+                    ALTER TABLE event ADD COLUMN IF NOT EXISTS max_lat DOUBLE PRECISION NOT NULL DEFAULT 0;
+                    CREATE INDEX IF NOT EXISTS idx_country_boundary_geog ON country_boundary USING GIST ((geom::geography));
+                    CREATE INDEX IF NOT EXISTS idx_event_observed_at ON event (latest_observed_at DESC, id ASC);
+                    CREATE INDEX IF NOT EXISTS idx_event_latest_geom ON event USING GIST (latest_geom);
+                    CREATE INDEX IF NOT EXISTS idx_article_match_article_url ON article_match (article_url);
+                    SELECT PostGIS_Version() AS ver;
+                    """
+                )
+                row = cur.fetchone()
+                if row:
+                    self._postgis_version = str(row["ver"]).split(" ")[0]
             return
 
         with self._lock, self._connect() as conn:
@@ -1150,38 +1143,44 @@ class Database:
         """Seed Natural Earth Admin 0 boundaries, country profiles, and curated EONET events."""
         started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if self._is_postgres:
-            with self._pg_advisory_lock(74839202):
-                with self._pg_tx() as cur:
-                    cur.execute(
-                        """
-                        DELETE FROM article
-                        WHERE original_url LIKE '%reuters.com/world/%-satellite-report%'
-                           OR original_url LIKE '%apnews.com/article/%'
-                           OR original_url LIKE '%earthobservatory.nasa.gov/IOTD/%'
-                           OR original_url LIKE '%example.org/%'
-                        """
-                    )
-                    cur.execute(
-                        """
-                        SELECT
-                            (SELECT COUNT(*) FROM event) AS ev_cnt,
-                            (SELECT COUNT(*) FROM sync_run WHERE started_at > NOW() - INTERVAL '15 seconds') AS recent_syncs
-                        """
-                    )
-                    chk = cur.fetchone()
-                    already_seeded_just_now = bool(chk and chk["ev_cnt"] >= 25 and chk["recent_syncs"] >= 3)
-                if already_seeded_just_now:
+            with self._pg_tx() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        (SELECT COUNT(*) FROM country_boundary) AS cb_cnt,
+                        (SELECT COUNT(*) FROM event) AS ev_cnt,
+                        (SELECT COUNT(*) FROM sync_run WHERE started_at > NOW() - INTERVAL '15 seconds') AS recent_syncs,
+                        (SELECT MAX(ended_at) FROM sync_run WHERE outcome = 'success') AS latest_sync
+                    """
+                )
+                chk = cur.fetchone()
+                if chk and chk["cb_cnt"] >= 200 and chk["ev_cnt"] >= 25 and (
+                    bool(os.environ.get("VERCEL")) or chk["recent_syncs"] >= 3
+                ):
+                    if chk["latest_sync"]:
+                        self.last_sync_at = _to_iso_utc(chk["latest_sync"]) or self.last_sync_at
                     self._refresh_sync_state_from_redis()
                     return
-                self.seed_boundaries_and_profiles()
-                seed_events = get_seed_eonet_events()
-                for ev in seed_events:
-                    self.upsert_event_with_observations(ev, resolve_spatial_and_news=True)
-                self.last_sync_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                self.log_sync_run("eonet", started, "success", len(seed_events))
-                self.log_sync_run("rest_countries", started, "success", len(get_fallback_country_profiles()))
-                self.log_sync_run("newsapi", started, "success", len(seed_events) * 3)
-                self._publish_sync_state()
+
+                cur.execute("SELECT pg_advisory_xact_lock(%s);", (74839202,))
+                cur.execute(
+                    """
+                    DELETE FROM article
+                    WHERE original_url LIKE '%reuters.com/world/%-satellite-report%'
+                       OR original_url LIKE '%apnews.com/article/%'
+                       OR original_url LIKE '%earthobservatory.nasa.gov/IOTD/%'
+                       OR original_url LIKE '%example.org/%'
+                    """
+                )
+            self.seed_boundaries_and_profiles()
+            seed_events = get_seed_eonet_events()
+            for ev in seed_events:
+                self.upsert_event_with_observations(ev, resolve_spatial_and_news=True)
+            self.last_sync_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.log_sync_run("eonet", started, "success", len(seed_events))
+            self.log_sync_run("rest_countries", started, "success", len(get_fallback_country_profiles()))
+            self.log_sync_run("newsapi", started, "success", len(seed_events) * 3)
+            self._publish_sync_state()
             return
 
         with self._lock, self._connect() as conn:

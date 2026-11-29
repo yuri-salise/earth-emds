@@ -1,6 +1,7 @@
 from functools import lru_cache
+import os
 from pathlib import Path
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ROOT_ENV = Path(__file__).resolve().parents[2] / ".env"
@@ -43,14 +44,24 @@ class Settings(BaseSettings):
 
     rest_countries_base_url: str = Field(default="https://restcountries.com/v3.1")
 
-    database_url: str = Field(default="sqlite:///earth_emds.db", repr=False)
-    redis_url: str = Field(default="redis://localhost:6379/0", repr=False)
+    database_url: str = Field(
+        default="sqlite:///earth_emds.db",
+        validation_alias=AliasChoices("DATABASE_URL", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING"),
+        repr=False,
+    )
+    redis_url: str = Field(
+        default="redis://localhost:6379/0",
+        validation_alias=AliasChoices("REDIS_URL", "KV_URL"),
+        repr=False,
+    )
     cache_ttl_seconds: int = Field(default=300, ge=10)
 
     environment: str = Field(default="development")
     frontend_origin: str = Field(default="http://localhost:3000")
     rate_limit_per_minute: int = Field(default=120, ge=10)
-    enable_background_worker: bool = Field(default=True)
+    enable_background_worker: bool = Field(
+        default_factory=lambda: not bool(os.environ.get("VERCEL"))
+    )
 
     @property
     def has_live_newsapi_key(self) -> bool:
