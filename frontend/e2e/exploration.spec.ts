@@ -11,6 +11,8 @@ test.describe('Primary User Journey & Exploration (FR-04..FR-15, NFR-01)', () =>
     await expect(page.getByTestId('last-updated-timestamp')).toBeVisible();
     await expect(page.getByTestId('globe-canvas')).toBeVisible();
 
+    await expect(page.locator('[role="option"]').first()).toBeVisible({ timeout: 15000 });
+
     // 2. Filter by Wildfires category and Open status within < 2000ms
     const startTime = Date.now();
     await page.getByTestId('category-filter-wildfires').click();
