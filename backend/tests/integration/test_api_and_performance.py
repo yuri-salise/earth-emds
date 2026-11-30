@@ -1,10 +1,12 @@
 import time
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.db import Database
 from app.main import create_app
+from app.services.scorer import score_and_rank_articles
 
 
 @pytest.fixture()
@@ -34,10 +36,13 @@ class TestApiIntegrationAndSecurity:
         assert "Content-Security-Policy" in resp.headers
 
         data = resp.json()
-        assert data["status"] in ("ok", "degraded")
+        # Snapshot only, no live sync yet: health must say so
+        assert data["status"] == "degraded"
+        assert data["cached_fallback"] is True
         assert "last_updated" in data
         assert "last_updated_at" in data
-        assert data["cache_freshness"] in ("fresh", "cached_fallback")
+        assert data["cache_freshness"] == "cached_fallback"
+        assert data["providers"]["rest_countries"]["outcome"] == "unknown"
         assert set(data["providers"].keys()) >= {"eonet", "rest_countries", "newsapi"}
         assert "disclaimers" in data
         assert "newsapi_budget" in data
@@ -81,7 +86,53 @@ class TestApiIntegrationAndSecurity:
         bad_bbox = client.get("/api/v1/events", params={"bbox": "999,999,-999,-999"})
         assert bad_bbox.status_code in (400, 422)
 
-    def test_event_detail_and_articles_endpoints(self, client):
+    @pytest.mark.parametrize("failure", ["timeout", 503, 429])
+    def test_provider_outage_keeps_stored_events_and_reports_degraded(
+        self, client, monkeypatch, failure
+    ):
+        def handler(request):
+            if failure == "timeout":
+                raise httpx.ConnectTimeout("simulated")
+            return httpx.Response(failure)
+
+        real = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
+        )
+        before = client.get("/api/v1/events").json()["total"]
+        assert client.post("/api/v1/sync").status_code == 200
+        assert client.get("/api/v1/events").json()["total"] == before
+        health = client.get("/api/v1/health").json()
+        assert health["status"] == "degraded"
+        assert health["providers"]["eonet"]["outcome"] == "error"
+        assert health["providers"]["eonet"]["error_class"]
+        assert health["providers"]["rest_countries"]["outcome"] != "success"
+
+    def test_start_up_removes_invented_rows_from_earlier_releases(self, test_db):
+        test_db.upsert_event_with_observations(
+            {
+                "id": "EONET_PHL_MAYON_2026",
+                "title": "Invented",
+                "category": "Volcanoes",
+                "status": "open",
+                "observations": [
+                    {
+                        "observed_at": "2026-10-01T00:00:00Z",
+                        "geom": {"type": "Point", "coordinates": [123.685, 13.257]},
+                    }
+                ],
+            }
+        )
+        test_db.seed_initial_data()
+        assert test_db.get_event_by_id("EONET_PHL_MAYON_2026") is None
+        assert test_db.get_event_by_id("EONET_17165") is not None
+
+    def test_rate_limited_response_carries_security_headers(self, client):
+        resp = [client.get("/api/v1/events/none") for _ in range(130)][-1]
+        assert resp.status_code == 429
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+    def test_event_detail_and_articles_endpoints(self, client, test_db):
         list_resp = client.get("/api/v1/events", params={"q": "Mayon"})
         assert list_resp.status_code == 200
         items = list_resp.json()["items"]
@@ -100,6 +151,22 @@ class TestApiIntegrationAndSecurity:
         assert "National Average" in phl["density_label"]
         assert "disclaimers" in detail
 
+        scored = score_and_rank_articles(
+            [
+                {
+                    "title": "Philippines raises alert at Mayon volcano",
+                    "url": "https://example.org/mayon",
+                    "publisher": "Example Wire",
+                    "published_at": "2026-01-07T00:00:00Z",
+                }
+            ],
+            detail["title"],
+            detail["category"],
+            ["Philippines"],
+            ["2026-01-07T00:00:00Z"],
+        )
+        with test_db._connect() as conn:
+            test_db._upsert_scored_articles_in_tx(conn, event_id, scored, "2026-01-07T00:00:00Z")
         articles_resp = client.get(f"/api/v1/events/{event_id}/articles")
         assert articles_resp.status_code == 200
         art_data = articles_resp.json()
@@ -173,9 +240,9 @@ class TestApiIntegrationAndSecurity:
         assert wildcard_resp.status_code == 200
         assert wildcard_resp.json()["total"] == 0
 
-        id_resp = client.get("/api/v1/events", params={"q": "EONET_PHL_MAYON_2026"})
+        id_resp = client.get("/api/v1/events", params={"q": "EONET_17165"})
         assert id_resp.status_code == 200
-        assert any(ev["id"] == "EONET_PHL_MAYON_2026" for ev in id_resp.json()["items"])
+        assert any(ev["id"] == "EONET_17165" for ev in id_resp.json()["items"])
 
     def test_2000_events_bbox_and_filter_benchmark_under_2_seconds(self, test_db, client):
         # Bulk insert 2,000 events with spatial coordinates across the globe
