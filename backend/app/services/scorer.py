@@ -215,8 +215,8 @@ def score_candidate_article(
         "original_url": raw_url,
         "title": title,
         "description": description or None,
-        "publisher": (article.get("publisher") or "News Wire").strip(),
-        "published_at": article.get("published_at") or datetime.now(timezone.utc).isoformat(),
+        "publisher": (article.get("publisher") or "Unknown publisher").strip(),
+        "published_at": article.get("published_at"),
         "score": score,
         "confidence_label": _confidence_label(score),
         "match_reasons": match_reasons,
@@ -245,7 +245,7 @@ def score_and_rank_articles(
             )
         except ValueError:
             continue
-        if scored["score"] < min_score or not scored["canonical_url"]:
+        if scored["score"] < min_score or not scored["canonical_url"] or not scored["published_at"]:
             continue
         url_key = scored["canonical_url"]
         existing = by_canonical.get(url_key)

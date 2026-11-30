@@ -16,11 +16,11 @@ DISCLAIMERS = {
     ),
     "population_density_caveat": (
         "Population density is a national macro-level average calculated from "
-        "REST Countries v3.1 (National Population ÷ Total Land Area in km²) and "
-        "does not measure local population exposure inside the hazard footprint."
+        "REST Countries v5 or bundled reference figures (National Population ÷ Total "
+        "Land Area in km²) and does not measure local population exposure inside the hazard footprint."
     ),
     "news_matching_caveat": (
-        "News articles from NewsAPI v2 are matched contextually by hazard keywords, "
+        "News articles from NewsAPI v2 or Google News RSS are matched contextually by hazard keywords, "
         "country/place names, and publication dates—not by verified GPS coordinates "
         "inside the disaster area."
     ),
@@ -42,7 +42,8 @@ class Settings(BaseSettings):
     eonet_poll_interval_seconds: int = Field(default=600, ge=30)
     eonet_closed_limit: int = Field(default=50, ge=1, le=500)
 
-    rest_countries_base_url: str = Field(default="https://restcountries.com/v3.1")
+    rest_countries_base_url: str = Field(default="https://api.restcountries.com/countries/v5")
+    rest_countries_api_key: str = Field(default="", repr=False)
 
     database_url: str = Field(
         default="sqlite:///earth_emds.db",

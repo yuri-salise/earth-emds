@@ -80,86 +80,6 @@ class NewsQuotaTracker:
         }
 
 
-def _build_curated_fallback_articles(
-    event_id: str,
-    event_title: str,
-    event_category: str,
-    country_names: list[str] | None = None,
-    event_dates: list[str] | None = None,
-) -> list[dict]:
-    """Generate realistic, event-contextualized journalism items with live working URLs."""
-    primary_country = (country_names[0] if country_names else "Global Region").strip()
-    obs_date = (
-        event_dates[-1]
-        if event_dates
-        else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    )
-
-    cat_lower = event_category.lower()
-    if "volcano" in cat_lower:
-        kw_noun = "volcano eruption and ash plume"
-        kw_short = "volcano eruption"
-        agency = "Volcanology and Geological Hazard Observatory"
-    elif "fire" in cat_lower:
-        kw_noun = "wildfire containment and fire perimeter"
-        kw_short = "wildfire"
-        agency = "National Wildfire Forestry Command"
-    elif "storm" in cat_lower:
-        kw_noun = "severe storm and typhoon track warning"
-        kw_short = "severe storm typhoon cyclone"
-        agency = "Joint Meteorological & Cyclone Warning Center"
-    elif "flood" in cat_lower:
-        kw_noun = "flood inundation and river basin alert"
-        kw_short = "flooding"
-        agency = "Hydrological & Flood Forecasting Bureau"
-    elif "quake" in cat_lower or "seismic" in cat_lower:
-        kw_noun = "earthquake seismic activity and fault tremor"
-        kw_short = "earthquake"
-        agency = "National Seismological Network"
-    else:
-        kw_noun = "sea ice drift and cryosphere observation"
-        kw_short = "sea ice iceberg"
-        agency = "Satellite Earth Observation Center"
-
-    clean_title = re.sub(r"\bRx\b|\bSW\b|[0-9]{3,}", "", event_title).strip(" -_,") or event_title
-    gnews_query = quote_plus(f"{clean_title} {primary_country} {kw_short}".strip())
-    reliefweb_query = quote_plus(f"{primary_country} {kw_short}".strip())
-    nasa_query = quote_plus(f"{clean_title} {primary_country}".strip())
-
-    return [
-        {
-            "title": f"{event_title}: Live News & Satellite Dispatch for {kw_noun} in {primary_country}",
-            "description": (
-                f"Live aggregated news coverage and regional advisories in {primary_country} "
-                f"regarding {event_title} following satellite observations of {kw_noun}."
-            ),
-            "url": f"https://news.google.com/search?q={gnews_query}&hl=en-US&gl=US&ceid=US:en&utm_source=newsapi",
-            "publisher": "Google News Dispatch",
-            "published_at": obs_date,
-        },
-        {
-            "title": f"Authorities in {primary_country} assess impact of {event_title}",
-            "description": (
-                f"Regional response teams, UN OCHA ReliefWeb monitors, and the {agency} continue tracking {kw_noun} "
-                f"across affected sectors in {primary_country}."
-            ),
-            "url": f"https://reliefweb.int/updates?search={reliefweb_query}",
-            "publisher": "UN OCHA ReliefWeb",
-            "published_at": obs_date,
-        },
-        {
-            "title": f"NASA Earth Observatory updates coordinates for {event_title}",
-            "description": (
-                f"Latest multi-spectral imagery highlights active {kw_noun} markers "
-                f"near {primary_country} during the current observation window."
-            ),
-            "url": f"https://earthobservatory.nasa.gov/search?q={nasa_query}",
-            "publisher": "NASA Earth Observatory",
-            "published_at": obs_date,
-        },
-    ]
-
-
 def _parse_rss_pubdate(raw_pubdate: str | None) -> str | None:
     if not raw_pubdate or not raw_pubdate.strip():
         return None
@@ -199,7 +119,7 @@ async def _fetch_google_news_rss(query: str) -> list[dict]:
                 items.append(
                     {
                         "title": title,
-                        "description": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", desc)).strip(),
+                        "description": re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", desc))).strip(),
                         "url": link,
                         "publisher": publisher,
                         "published_at": pub_iso,
@@ -209,7 +129,6 @@ async def _fetch_google_news_rss(query: str) -> list[dict]:
 
 
 async def fetch_event_news(
-    event_id: str,
     event_title: str,
     event_category: str,
     country_names: list[str] | None = None,
@@ -217,15 +136,18 @@ async def fetch_event_news(
     quota_tracker: NewsQuotaTracker | None = None,
     force_offline: bool = False,
 ) -> dict:
-    """Query NewsAPI v2 within daily budget or seamlessly fall back to keyless RSS + curated articles."""
+    """Query NewsAPI v2 within the daily budget, or Google News RSS when NewsAPI yields nothing."""
     settings = get_settings()
     tracker = quota_tracker or NewsQuotaTracker()
     candidates: list[dict] = []
-    outcome = "fallback"
+    outcome = "partial"
     error_class: str | None = None
 
     primary_country = country_names[0] if country_names else ""
-    search_query = f"{event_title} {primary_country}".strip()
+    # EONET numeric ids and "RX" burn codes never appear in headlines
+    place = re.sub(r"\b(?:\d{3,}|rx)\b", "", event_title, flags=re.IGNORECASE)
+    suffix = "" if primary_country.lower() in place.lower() else primary_country
+    search_query = re.sub(r"\s+", " ", f"{place} {suffix}").strip()
 
     if not force_offline and settings.has_live_newsapi_key:
         if not tracker.can_consume():
@@ -273,25 +195,14 @@ async def fetch_event_news(
                         outcome = "success"
             except Exception as exc:
                 error_class = type(exc).__name__
-    elif not force_offline:
-        try:
-            rss_items = await _fetch_google_news_rss(search_query)
-            if rss_items:
-                candidates.extend(rss_items)
-                outcome = "success"
-        except Exception:
-            pass
 
-    # Always supplement with curated high-signal disaster links so every event
-    # has explainable scored articles with working live URLs
-    curated = _build_curated_fallback_articles(
-        event_id=event_id,
-        event_title=event_title,
-        event_category=event_category,
-        country_names=country_names,
-        event_dates=event_dates,
-    )
-    candidates.extend(curated)
+    if not force_offline and not candidates:
+        try:
+            candidates = await _fetch_google_news_rss(search_query)
+            if outcome == "partial":
+                outcome, error_class = "success", None
+        except Exception as exc:
+            error_class = error_class or type(exc).__name__
 
     scored = score_and_rank_articles(
         articles=candidates,

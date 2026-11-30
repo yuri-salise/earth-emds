@@ -7,8 +7,8 @@ from app.services.demographics import (
     format_density_label,
 )
 
-# Built-in demographic dataset (REST Countries v3.1 baseline) so country profiles
-# are always available even when offline or during upstream rate-limiting.
+# Bundled reference profiles, used when REST Countries v5 has no API key or is unreachable.
+BUNDLED_AT = "2026-11-09T00:00:00Z"  # date this table entered the repository
 _RAW_FALLBACK_COUNTRIES: list[tuple[str, str, str, int, float, dict]] = [
     ("PHL", "PH", "Philippines", 117337368, 300000.0, {"PHP": {"name": "Philippine peso", "symbol": "₱"}}),
     ("USA", "US", "United States", 334914895, 9372610.0, {"USD": {"name": "United States dollar", "symbol": "$"}}),
@@ -76,7 +76,6 @@ _RAW_FALLBACK_COUNTRIES: list[tuple[str, str, str, int, float, dict]] = [
 
 
 def get_fallback_country_profiles() -> dict[str, dict]:
-    now_iso = datetime.now(timezone.utc).isoformat()
     profiles: dict[str, dict] = {}
     for iso3, iso2, name, pop, area, curr in _RAW_FALLBACK_COUNTRIES:
         density = calculate_population_density(pop, area)
@@ -89,93 +88,102 @@ def get_fallback_country_profiles() -> dict[str, dict]:
             "population_density": density,
             "density_label": format_density_label(density),
             "currencies": curr,
-            "retrieved_at": now_iso,
+            "retrieved_at": BUNDLED_AT,
         }
     return profiles
 
 
+PAGE_SIZE = 100  # free-plan maximum
+RESPONSE_FIELDS = "names.common,codes.alpha_2,codes.alpha_3,population,area.kilometers,currencies"
+
+
+def _parse_currencies(raw: object) -> dict:
+    """Return {code: {name, symbol}} from either a code-keyed object or a list with codes."""
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, list):
+        items = [(c.get("code"), c) for c in raw if isinstance(c, dict)]
+    else:
+        return {}
+    return {
+        str(code): {"name": c.get("name") or str(code), "symbol": c.get("symbol") or ""}
+        for code, c in items
+        if code and isinstance(c, dict)
+    }
+
+
 def parse_rest_country_payload(raw: dict) -> dict | None:
-    """Parse a single REST Countries v3.1 country object, omitting iso_a3 == '-99'."""
+    """Parse a single REST Countries v5 country object, omitting unresolved codes."""
     if not isinstance(raw, dict):
         return None
-    iso3 = str(raw.get("cca3") or "").strip().upper()
-    if not iso3 or iso3 == "-99" or len(iso3) != 3:
+    codes = raw.get("codes") or {}
+    iso3 = str(codes.get("alpha_3") or "").strip().upper()
+    if len(iso3) != 3 or not iso3.isalpha():
         return None
-    iso2 = str(raw.get("cca2") or "").strip().upper() or iso3[:2]
-
-    name_obj = raw.get("name")
-    if isinstance(name_obj, dict):
-        name = str(name_obj.get("common") or name_obj.get("official") or iso3).strip()
-    else:
-        name = str(name_obj or iso3).strip()
 
     pop_raw = raw.get("population")
     population = int(pop_raw) if isinstance(pop_raw, (int, float)) and pop_raw >= 0 else None
-
-    area_raw = raw.get("area")
-    area_sq_km = float(area_raw) if isinstance(area_raw, (int, float)) else None
-
+    area_raw = (raw.get("area") or {}).get("kilometers")
+    area_sq_km = float(area_raw) if isinstance(area_raw, (int, float)) and area_raw >= 0 else None
     density = calculate_population_density(population, area_sq_km)
-    currencies = raw.get("currencies") if isinstance(raw.get("currencies"), dict) else {}
 
     return {
         "iso_a3": iso3,
-        "iso_a2": iso2,
-        "name": name,
+        "iso_a2": str(codes.get("alpha_2") or "").strip().upper(),
+        "name": str((raw.get("names") or {}).get("common") or iso3).strip(),
         "population": population,
-        "area_sq_km": area_sq_km if (area_sq_km is not None and area_sq_km >= 0) else None,
+        "area_sq_km": area_sq_km,
         "population_density": density,
         "density_label": format_density_label(density),
-        "currencies": currencies,
+        "currencies": _parse_currencies(raw.get("currencies")),
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
-async def fetch_country_profiles(
-    iso_codes: list[str],
-    force_offline: bool = False,
-) -> dict[str, dict]:
-    """Fetch country profiles for given ISO3 codes from REST Countries v3.1 with fallback."""
-    valid_codes = sorted(
-        {
-            c.strip().upper()
-            for c in iso_codes
-            if isinstance(c, str) and len(c.strip()) == 3 and c.strip() != "-99"
-        }
-    )
-    if not valid_codes:
-        return {}
+async def fetch_country_profiles(force_offline: bool = False) -> dict:
+    """Fetch all country profiles from REST Countries v5 (3 paginated requests).
 
-    fallback_map = get_fallback_country_profiles()
-    results: dict[str, dict] = {
-        code: fallback_map[code]
-        for code in valid_codes
-        if code in fallback_map
-    }
-
-    if force_offline:
-        return results
-
+    Returns {"outcome", "profiles", "error_class"}. Profiles are empty when the API was not
+    reached, so the caller keeps the stored (bundled or previously fetched) values.
+    """
     settings = get_settings()
-    url = f"{settings.rest_countries_base_url.rstrip('/')}/alpha"
-    params = {
-        "codes": ",".join(valid_codes),
-        "fields": "name,cca2,cca3,population,area,currencies",
-    }
+    key = settings.rest_countries_api_key.strip()
+    if force_offline or not key:
+        reason = "Offline" if force_offline else "ApiKeyMissing"
+        return {"outcome": "partial", "profiles": {}, "error_class": reason}
+
+    profiles: dict[str, dict] = {}
     try:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(5.0, connect=2.5),
-            headers={"Accept": "application/json", "User-Agent": "earth-emds/1.0"},
+            timeout=httpx.Timeout(8.0, connect=3.0),
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Accept": "application/json",
+                "User-Agent": "earth-emds/1.0",
+            },
         ) as client:
-            resp = await client.get(url, params=params)
-            resp.raise_for_status()
-            payload = resp.json()
-            if isinstance(payload, list):
-                for item in payload:
+            offset = 0
+            while True:
+                resp = await client.get(
+                    settings.rest_countries_base_url.rstrip("/"),
+                    params={"response_fields": RESPONSE_FIELDS, "limit": PAGE_SIZE, "offset": offset},
+                )
+                resp.raise_for_status()
+                data = resp.json()["data"]
+                for item in data["objects"]:
                     parsed = parse_rest_country_payload(item)
                     if parsed:
-                        results[parsed["iso_a3"]] = parsed
-    except Exception:
-        pass
-
-    return results
+                        profiles[parsed["iso_a3"]] = parsed
+                offset += PAGE_SIZE
+                if not data["objects"] or not data["meta"].get("more"):
+                    break
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        return {
+            "outcome": "rate_limited" if code == 429 else "error",
+            "profiles": profiles,
+            "error_class": f"HTTP_{code}",
+        }
+    except Exception as exc:
+        return {"outcome": "error", "profiles": profiles, "error_class": type(exc).__name__}
+    return {"outcome": "success", "profiles": profiles, "error_class": None}

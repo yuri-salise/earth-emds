@@ -1,5 +1,6 @@
+import asyncio
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -9,13 +10,17 @@ import threading
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from app.adapters.eonet import fetch_eonet_events, get_seed_eonet_events
-from app.adapters.newsapi import NewsQuotaTracker, _build_curated_fallback_articles, fetch_event_news
+from app.adapters.eonet import (
+    fetch_eonet_events,
+    get_snapshot_captured_at,
+    get_snapshot_eonet_events,
+)
+from app.adapters.newsapi import NewsQuotaTracker, fetch_event_news
 from app.adapters.rest_countries import fetch_country_profiles, get_fallback_country_profiles
 from app.cache import RedisCache
 from app.config import get_settings
 from app.services.demographics import format_density_label
-from app.services.scorer import ALGORITHM_VERSION, score_and_rank_articles
+from app.services.scorer import ALGORITHM_VERSION
 from app.services.spatial import (
     extract_geometry_bbox,
     load_admin0_boundaries,
@@ -32,6 +37,16 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_SQLITE_PATH = Path(__file__).resolve().parents[1] / "earth_emds.db"
 POSTGIS_SCHEMA_PATH = Path(__file__).resolve().parents[1] / "sql" / "init_postgis.sql"
+
+# Search-result links that earlier releases stored as if they were articles
+_INVENTED_ARTICLE_SQL = (
+    "original_url LIKE 'https://news.google.com/search?%' "
+    "OR original_url LIKE 'https://reliefweb.int/updates?search=%' "
+    "OR original_url LIKE 'https://earthobservatory.nasa.gov/search?%' "
+    "OR original_url LIKE '%reuters.com/world/%-satellite-report%' "
+    "OR original_url LIKE '%earthobservatory.nasa.gov/IOTD/%' "
+    "OR original_url LIKE '%example.org/%'"
+)
 
 _PG_POSTGIS_COUNTRY_SQL = """
 WITH obs AS (
@@ -352,7 +367,7 @@ class Database:
                     name TEXT NOT NULL,
                     bbox_json TEXT NOT NULL,
                     polygons_json TEXT NOT NULL,
-                    dataset_version TEXT NOT NULL DEFAULT 'ne_10m_admin_0_v5.1.1'
+                    dataset_version TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS country_profile (
@@ -448,7 +463,20 @@ class Database:
 
     def seed_boundaries_and_profiles(self) -> None:
         boundaries = load_admin0_boundaries()
-        profiles = get_fallback_country_profiles()
+        bundled = get_fallback_country_profiles()
+        # Every boundary gets a profile row; figures stay NULL until a source provides them
+        profiles = {
+            b["iso_a3"]: bundled.get(b["iso_a3"])
+            or {
+                "iso_a2": b["iso_a2"],
+                "name": b["name"],
+                "population": None,
+                "area_sq_km": None,
+                "population_density": None,
+                "currencies": {},
+            }
+            for b in boundaries
+        }
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         if self._is_postgres:
@@ -470,7 +498,7 @@ class Database:
             ]
             profile_rows = [
                 (
-                    p["iso_a3"],
+                    iso3,
                     p["iso_a2"],
                     p["name"],
                     p["population"],
@@ -502,14 +530,7 @@ class Database:
                     """
                     INSERT INTO country_profile (iso_a3, iso_a2, name, population, area_sq_km, population_density, currencies, retrieved_at)
                     VALUES %s
-                    ON CONFLICT (iso_a3) DO UPDATE SET
-                        iso_a2 = EXCLUDED.iso_a2,
-                        name = EXCLUDED.name,
-                        population = EXCLUDED.population,
-                        area_sq_km = EXCLUDED.area_sq_km,
-                        population_density = EXCLUDED.population_density,
-                        currencies = EXCLUDED.currencies,
-                        retrieved_at = EXCLUDED.retrieved_at
+                    ON CONFLICT (iso_a3) DO NOTHING
                     """,
                     profile_rows,
                     template="(%s, %s, %s, %s, %s, %s, %s::jsonb, %s::timestamptz)",
@@ -546,18 +567,11 @@ class Database:
                 """
                 INSERT INTO country_profile (iso_a3, iso_a2, name, population, area_sq_km, population_density, currencies_json, retrieved_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(iso_a3) DO UPDATE SET
-                    iso_a2 = excluded.iso_a2,
-                    name = excluded.name,
-                    population = excluded.population,
-                    area_sq_km = excluded.area_sq_km,
-                    population_density = excluded.population_density,
-                    currencies_json = excluded.currencies_json,
-                    retrieved_at = excluded.retrieved_at
+                ON CONFLICT(iso_a3) DO NOTHING
                 """,
                 [
                     (
-                        p["iso_a3"],
+                        iso3,
                         p["iso_a2"],
                         p["name"],
                         p["population"],
@@ -616,9 +630,9 @@ class Database:
     def upsert_event_with_observations(
         self,
         event_data: dict,
-        resolve_spatial_and_news: bool = True,
+        resolve_spatial: bool = True,
     ) -> None:
-        """Idempotently upsert a single event, its observations, spatial country matches, and articles."""
+        """Idempotently upsert a single event, its observations, and spatial country matches."""
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         dedup_obs: dict[str, dict] = {}
         for o in event_data.get("observations") or []:
@@ -717,7 +731,7 @@ class Database:
                     ],
                     template="(%s, %s::timestamptz, ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326)), %s, %s)",
                 )
-                if resolve_spatial_and_news:
+                if resolve_spatial:
                     cur.execute(_PG_POSTGIS_COUNTRY_SQL, (event_data["id"],))
                     country_matches = [dict(r) for r in cur.fetchall()]
                     cur.execute("DELETE FROM event_country WHERE event_id = %s", (event_data["id"],))
@@ -740,30 +754,6 @@ class Database:
                             """,
                             ec_rows,
                         )
-                    cur.execute(
-                        "SELECT COUNT(*) AS cnt FROM article_match WHERE event_id = %s",
-                        (event_data["id"],),
-                    )
-                    existing_art_cnt = int(cur.fetchone()["cnt"])
-                    if existing_art_cnt == 0:
-                        country_names = [cm["name"] for cm in country_matches]
-                        event_dates = [o["observed_at"] for o in observations]
-                        curated_candidates = _build_curated_fallback_articles(
-                            event_id=event_data["id"],
-                            event_title=event_data["title"],
-                            event_category=event_data["category"],
-                            country_names=country_names,
-                            event_dates=event_dates,
-                        )
-                        scored_articles = score_and_rank_articles(
-                            articles=curated_candidates,
-                            event_title=event_data["title"],
-                            event_category=event_data["category"],
-                            country_names=country_names,
-                            event_dates=event_dates,
-                            min_score=25,
-                        )
-                        self._upsert_scored_articles_pg(cur, event_data["id"], scored_articles, now_iso)
             self.cache.invalidate_all()
             return
 
@@ -847,7 +837,7 @@ class Database:
                 ],
             )
 
-            if resolve_spatial_and_news:
+            if resolve_spatial:
                 country_matches = resolve_event_countries(geoms)
                 conn.execute("DELETE FROM event_country WHERE event_id = ?", (event_data["id"],))
                 for cm in country_matches:
@@ -865,30 +855,6 @@ class Database:
                         """,
                         (event_data["id"], cm["iso_a3"], cm["match_method"]),
                     )
-
-                existing_art_cnt = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM article_match WHERE event_id = ?",
-                    (event_data["id"],),
-                ).fetchone()["cnt"]
-                if existing_art_cnt == 0:
-                    country_names = [cm["name"] for cm in country_matches]
-                    event_dates = [o["observed_at"] for o in observations]
-                    curated_candidates = _build_curated_fallback_articles(
-                        event_id=event_data["id"],
-                        event_title=event_data["title"],
-                        event_category=event_data["category"],
-                        country_names=country_names,
-                        event_dates=event_dates,
-                    )
-                    scored_articles = score_and_rank_articles(
-                        articles=curated_candidates,
-                        event_title=event_data["title"],
-                        event_category=event_data["category"],
-                        country_names=country_names,
-                        event_dates=event_dates,
-                        min_score=25,
-                    )
-                    self._upsert_scored_articles_in_tx(conn, event_data["id"], scored_articles, now_iso)
         self.cache.invalidate_all()
 
     def _upsert_scored_articles_pg(
@@ -1140,76 +1106,142 @@ class Database:
         self.cache.invalidate_all()
 
     def seed_initial_data(self) -> None:
-        """Seed Natural Earth Admin 0 boundaries, country profiles, and curated EONET events."""
-        started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        """Load boundaries and profiles; an empty database also gets the bundled EONET snapshot."""
+        if not self._is_postgres:
+            return self._seed_locked()
+        # Session lock: worker and gateway start together and must not migrate at the same time
+        conn = self._pg_pool.getconn()
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(%s);", (74839202,))
+            try:
+                self._seed_locked()
+            finally:
+                with conn, conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s);", (74839202,))
+        finally:
+            self._pg_pool.putconn(conn)
+
+    def _seed_locked(self) -> None:
+        version = load_admin0_boundaries()[0]["dataset_version"]
         if self._is_postgres:
             with self._pg_tx() as cur:
+                # Remove rows written by releases that shipped invented events and headlines
+                cur.execute("DELETE FROM event WHERE id !~ '^EONET_[0-9]+$'")
+                cur.execute(f"DELETE FROM article WHERE {_INVENTED_ARTICLE_SQL}")
                 cur.execute(
                     """
                     SELECT
-                        (SELECT COUNT(*) FROM country_boundary) AS cb_cnt,
+                        (SELECT COUNT(*) FROM country_boundary WHERE dataset_version = %s) AS cb_cnt,
                         (SELECT COUNT(*) FROM event) AS ev_cnt,
-                        (SELECT COUNT(*) FROM sync_run WHERE started_at > NOW() - INTERVAL '15 seconds') AS recent_syncs,
-                        (SELECT MAX(ended_at) FROM sync_run WHERE outcome = 'success') AS latest_sync
-                    """
+                        (SELECT MAX(ended_at) FROM sync_run
+                         WHERE provider = 'eonet' AND outcome = 'success') AS latest_sync
+                    """,
+                    (version,),
                 )
                 chk = cur.fetchone()
-                if chk and chk["cb_cnt"] >= 50 and chk["ev_cnt"] >= 25 and (
-                    bool(os.environ.get("VERCEL")) or chk["recent_syncs"] >= 3
-                ):
-                    if chk["latest_sync"]:
-                        self.last_sync_at = _to_iso_utc(chk["latest_sync"]) or self.last_sync_at
-                    self._refresh_sync_state_from_redis()
-                    return
-
-                cur.execute("SELECT pg_advisory_xact_lock(%s);", (74839202,))
-                cur.execute(
-                    """
-                    DELETE FROM article
-                    WHERE original_url LIKE '%reuters.com/world/%-satellite-report%'
-                       OR original_url LIKE '%apnews.com/article/%'
-                       OR original_url LIKE '%earthobservatory.nasa.gov/IOTD/%'
-                       OR original_url LIKE '%example.org/%'
-                    """
+            boundaries_current, has_events = bool(chk["cb_cnt"]), bool(chk["ev_cnt"])
+            latest_sync = _to_iso_utc(chk["latest_sync"])
+        else:
+            with self._lock, self._connect() as conn:
+                conn.execute("DELETE FROM event WHERE id NOT GLOB 'EONET_[0-9]*'")
+                conn.execute(f"DELETE FROM article WHERE {_INVENTED_ARTICLE_SQL}")
+                boundaries_current = bool(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM country_boundary WHERE dataset_version = ?", (version,)
+                    ).fetchone()[0]
                 )
-            self.seed_boundaries_and_profiles()
-            seed_events = get_seed_eonet_events()
-            for ev in seed_events:
-                self.upsert_event_with_observations(ev, resolve_spatial_and_news=True)
-            self.last_sync_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            self.log_sync_run("eonet", started, "success", len(seed_events))
-            self.log_sync_run("rest_countries", started, "success", len(get_fallback_country_profiles()))
-            self.log_sync_run("newsapi", started, "success", len(seed_events) * 3)
-            self._publish_sync_state()
-            return
+                has_events = bool(conn.execute("SELECT COUNT(*) FROM event").fetchone()[0])
+                latest_sync = conn.execute(
+                    "SELECT MAX(ended_at) FROM sync_run WHERE provider = 'eonet' AND outcome = 'success'"
+                ).fetchone()[0]
 
+        if not boundaries_current:
+            self.seed_boundaries_and_profiles()
+            if has_events:
+                self._rematch_stored_events()
+        if not has_events:
+            for ev in get_snapshot_eonet_events():
+                self.upsert_event_with_observations(ev)
+        # Until a live sync succeeds, report the snapshot for what it is
+        self.last_sync_at = latest_sync or get_snapshot_captured_at()
+        self.cached_fallback_active = latest_sync is None
+        if latest_sync is None:
+            self._publish_sync_state()
+        else:
+            self._refresh_sync_state_from_redis()
+
+    def _rematch_stored_events(self) -> None:
+        """Recompute event_country after the boundary dataset changes, and requeue news lookups
+        for events left without articles."""
+        no_articles = "id NOT IN (SELECT event_id FROM article_match)"
+        if self._is_postgres:
+            with self._pg_tx() as cur:
+                cur.execute(
+                    "UPDATE event SET news_enriched_on_open = FALSE, news_enriched_on_close = FALSE "
+                    f"WHERE {no_articles}"
+                )
+                cur.execute("DELETE FROM event_country")
+                cur.execute("SELECT id FROM event")
+                for event_id in [r["id"] for r in cur.fetchall()]:
+                    cur.execute(_PG_POSTGIS_COUNTRY_SQL, (event_id,))
+                    rows = [(event_id, m["iso_a3"], m["match_method"]) for m in cur.fetchall()]
+                    if rows:
+                        psycopg2.extras.execute_values(
+                            cur,
+                            "INSERT INTO event_country (event_id, iso_a3, match_method) VALUES %s "
+                            "ON CONFLICT DO NOTHING",
+                            rows,
+                        )
+        else:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE event SET news_enriched_on_open = 0, news_enriched_on_close = 0 "
+                    f"WHERE {no_articles}"
+                )
+                conn.execute("DELETE FROM event_country")
+                for (event_id,) in conn.execute("SELECT id FROM event").fetchall():
+                    geoms = [
+                        json.loads(r["geom_json"])
+                        for r in conn.execute(
+                            "SELECT geom_json FROM observation WHERE event_id = ?", (event_id,)
+                        )
+                    ]
+                    conn.executemany(
+                        "INSERT INTO event_country (event_id, iso_a3, match_method) VALUES (?, ?, ?)",
+                        [
+                            (event_id, m["iso_a3"], m["match_method"])
+                            for m in resolve_event_countries(geoms)
+                        ],
+                    )
+        self.cache.invalidate_all()
+
+    def _rest_countries_fresh(self) -> bool:
+        """True when REST Countries succeeded in the last 24 h (free plan: 1,000 requests/month)."""
+        # records_processed > 100 ignores the fake "success" rows logged by earlier releases
+        if self._is_postgres:
+            with self._pg_tx() as cur:
+                cur.execute(
+                    "SELECT 1 FROM sync_run WHERE provider = 'rest_countries' AND outcome = 'success' "
+                    "AND ended_at > NOW() - INTERVAL '24 hours' AND records_processed > 100 LIMIT 1"
+                )
+                return cur.fetchone() is not None
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                DELETE FROM article
-                WHERE original_url LIKE '%reuters.com/world/%-satellite-report%'
-                   OR original_url LIKE '%apnews.com/article/%'
-                   OR original_url LIKE '%earthobservatory.nasa.gov/IOTD/%'
-                   OR original_url LIKE '%example.org/%'
-                """
-            )
-        self.seed_boundaries_and_profiles()
-        seed_events = get_seed_eonet_events()
-        for ev in seed_events:
-            self.upsert_event_with_observations(ev, resolve_spatial_and_news=True)
-        self.last_sync_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.log_sync_run("eonet", started, "success", len(seed_events))
-        self.log_sync_run("rest_countries", started, "success", len(get_fallback_country_profiles()))
-        self.log_sync_run("newsapi", started, "success", len(seed_events) * 3)
-        self._publish_sync_state()
+            row = conn.execute(
+                "SELECT 1 FROM sync_run WHERE provider = 'rest_countries' AND outcome = 'success' "
+                "AND ended_at > ? AND records_processed > 100 LIMIT 1",
+                (cutoff,),
+            ).fetchone()
+            return row is not None
 
     async def run_live_sync(self, force_offline: bool = False) -> dict:
         """Run full multi-provider synchronization pipeline (EONET -> Spatial -> REST Countries -> NewsAPI)."""
         started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        eonet_res = await fetch_eonet_events(include_closed=True, force_offline=force_offline)
+        eonet_res = await fetch_eonet_events(force_offline=force_offline)
         events = eonet_res["events"]
         for ev in events:
-            self.upsert_event_with_observations(ev, resolve_spatial_and_news=True)
+            self.upsert_event_with_observations(ev, resolve_spatial=True)
 
         self.log_sync_run(
             "eonet",
@@ -1219,18 +1251,12 @@ class Database:
             eonet_res.get("error_class"),
         )
 
-        # Enrich any matched ISO codes via REST Countries
-        if self._is_postgres:
-            with self._pg_tx() as cur:
-                cur.execute("SELECT DISTINCT iso_a3 FROM event_country WHERE iso_a3 <> '-99'")
-                iso_codes = [r["iso_a3"] for r in cur.fetchall()]
-        else:
-            with self._lock, self._connect() as conn:
-                iso_rows = conn.execute("SELECT DISTINCT iso_a3 FROM event_country WHERE iso_a3 <> '-99'").fetchall()
-                iso_codes = [r["iso_a3"] for r in iso_rows]
-
+        # Refresh country profiles from REST Countries at most once per day
         rc_started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        profiles = await fetch_country_profiles(iso_codes, force_offline=force_offline)
+        rc_fresh = not force_offline and self._rest_countries_fresh()
+        rc_res = None if rc_fresh else await fetch_country_profiles(force_offline=force_offline)
+        known = {b["iso_a3"] for b in load_admin0_boundaries()}
+        profiles = {k: v for k, v in (rc_res["profiles"] if rc_res else {}).items() if k in known}
         if profiles:
             if self._is_postgres:
                 p_rows = [
@@ -1288,9 +1314,12 @@ class Database:
                                 p["retrieved_at"],
                             ),
                         )
-        self.log_sync_run("rest_countries", rc_started, "success", len(profiles))
+        if rc_res:
+            self.log_sync_run(
+                "rest_countries", rc_started, rc_res["outcome"], len(profiles), rc_res["error_class"]
+            )
 
-        # Enrich up to 5 events needing discovery or closure news enrichment (FR-10, NFR-09)
+        # Enrich up to 20 events needing discovery or closure news enrichment (FR-10, NFR-09)
         news_started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         news_count = 0
         news_outcome = "success"
@@ -1306,14 +1335,12 @@ class Database:
                     WHERE (status = 'open' AND news_enriched_on_open = FALSE)
                        OR (status = 'closed' AND news_enriched_on_close = FALSE)
                     ORDER BY latest_observed_at DESC
-                    LIMIT 5
+                    LIMIT 20
                     """
                 )
                 target_ids = [r["id"] for r in cur.fetchall()]
                 ev_by_id = {ev["id"]: ev for ev in events}
                 target_events = [ev_by_id[eid] for eid in target_ids if eid in ev_by_id]
-                if not target_events:
-                    target_events = events[:5]
                 if target_events:
                     t_ids = [ev["id"] for ev in target_events]
                     cur.execute(
@@ -1336,14 +1363,12 @@ class Database:
                     WHERE (status = 'open' AND news_enriched_on_open = 0)
                        OR (status = 'closed' AND news_enriched_on_close = 0)
                     ORDER BY latest_observed_at DESC
-                    LIMIT 5
+                    LIMIT 20
                     """
                 ).fetchall()
                 target_ids = [r["id"] for r in target_rows]
                 ev_by_id = {ev["id"]: ev for ev in events}
                 target_events = [ev_by_id[eid] for eid in target_ids if eid in ev_by_id]
-                if not target_events:
-                    target_events = events[:5]
 
                 if target_events:
                     t_ids = [ev["id"] for ev in target_events]
@@ -1360,23 +1385,27 @@ class Database:
                     ).fetchall():
                         countries_map.setdefault(cr["event_id"], []).append(cr["name"])
 
-        for ev in target_events:
-            res = await fetch_event_news(
-                event_id=ev["id"],
-                event_title=ev["title"],
-                event_category=ev["category"],
-                country_names=countries_map.get(ev["id"], []),
-                event_dates=[o["observed_at"] for o in ev["observations"]],
-                quota_tracker=self.quota_tracker,
-                force_offline=force_offline,
+        news_results = await asyncio.gather(
+            *(
+                fetch_event_news(
+                    event_title=ev["title"],
+                    event_category=ev["category"],
+                    country_names=countries_map.get(ev["id"], []),
+                    event_dates=[o["observed_at"] for o in ev["observations"]],
+                    quota_tracker=self.quota_tracker,
+                    force_offline=force_offline,
+                )
+                for ev in target_events
             )
+        )
+        for ev, res in zip(target_events, news_results):
             if res["outcome"] == "rate_limited":
                 news_outcome = "rate_limited"
                 news_error_class = res.get("error_class") or "QuotaExhausted"
-            elif res.get("error_class") and news_outcome == "success":
+            elif res["outcome"] != "success" and news_outcome == "success":
                 news_outcome = "partial"
                 news_error_class = res.get("error_class")
-            if res["articles"]:
+            if res["outcome"] in ("success", "rate_limited") and not res["error_class"]:
                 if self._is_postgres:
                     with self._pg_tx() as cur:
                         self._upsert_scored_articles_pg(cur, ev["id"], res["articles"], now_iso)
@@ -1405,7 +1434,8 @@ class Database:
                             )
             news_count += len(res["articles"])
         self.log_sync_run("newsapi", news_started, news_outcome, news_count, news_error_class)
-        self.last_sync_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if events and not force_offline:
+            self.last_sync_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.cached_fallback_active = eonet_res.get("error_class") is not None
         self._publish_sync_state()
         return {
@@ -1594,7 +1624,6 @@ class Database:
                             {
                                 "observed_at": orow["observed_at"],
                                 "geom": geom,
-                                "geometry": geom,
                                 "magnitude_value": orow["magnitude_value"],
                                 "magnitude_unit": orow["magnitude_unit"],
                             }
@@ -1608,7 +1637,6 @@ class Database:
                     {
                         "observed_at": r["latest_observed_at"],
                         "geom": latest_geom,
-                        "geometry": latest_geom,
                         "magnitude_value": r["latest_magnitude_value"],
                         "magnitude_unit": r["latest_magnitude_unit"],
                     }
@@ -1625,7 +1653,6 @@ class Database:
                         "last_updated_at": r["last_updated_at"],
                         "observed_at": r["latest_observed_at"],
                         "latest_observed_at": r["latest_observed_at"],
-                        "geometry": latest_geom,
                         "magnitude_value": r["latest_magnitude_value"],
                         "magnitude_unit": r["latest_magnitude_unit"],
                         "bbox": [r["min_lon"], r["min_lat"], r["max_lon"], r["max_lat"]],
@@ -1794,7 +1821,6 @@ class Database:
                         {
                             "observed_at": _to_iso_utc(orow["observed_at"]),
                             "geom": geom,
-                            "geometry": geom,
                             "magnitude_value": orow["magnitude_value"],
                             "magnitude_unit": orow["magnitude_unit"],
                         }
@@ -1815,7 +1841,6 @@ class Database:
                         {
                             "observed_at": latest_ts,
                             "geom": latest_geom,
-                            "geometry": latest_geom,
                             "magnitude_value": r["latest_magnitude_value"],
                             "magnitude_unit": r["latest_magnitude_unit"],
                         }
@@ -1832,7 +1857,6 @@ class Database:
                         "last_updated_at": _to_iso_utc(r["last_updated_at"]),
                         "observed_at": latest_ts,
                         "latest_observed_at": latest_ts,
-                        "geometry": latest_geom,
                         "magnitude_value": r["latest_magnitude_value"],
                         "magnitude_unit": r["latest_magnitude_unit"],
                         "bbox": [r["min_lon"], r["min_lat"], r["max_lon"], r["max_lat"]],
@@ -1872,7 +1896,6 @@ class Database:
                     SELECT
                         id, title, category, status, closed_at, sources,
                         first_seen_at, last_updated_at, latest_observed_at,
-                        ST_AsGeoJSON(latest_geom) AS latest_geom_json,
                         latest_magnitude_value, latest_magnitude_unit,
                         min_lon, min_lat, max_lon, max_lat
                     FROM event
@@ -1900,7 +1923,6 @@ class Database:
                         {
                             "observed_at": _to_iso_utc(orow["observed_at"]),
                             "geom": geom,
-                            "geometry": geom,
                             "magnitude_value": orow["magnitude_value"],
                             "magnitude_unit": orow["magnitude_unit"],
                         }
@@ -1938,11 +1960,6 @@ class Database:
                     )
 
             articles = self.get_articles_for_event(event_id)
-            latest_geom = (
-                json.loads(r["latest_geom_json"])
-                if r["latest_geom_json"]
-                else (observations[-1]["geom"] if observations else {"type": "Point", "coordinates": [0.0, 0.0]})
-            )
             latest_ts = _to_iso_utc(r["latest_observed_at"])
             result = {
                 "id": r["id"],
@@ -1955,7 +1972,6 @@ class Database:
                 "last_updated_at": _to_iso_utc(r["last_updated_at"]),
                 "observed_at": latest_ts,
                 "latest_observed_at": latest_ts,
-                "geometry": latest_geom,
                 "magnitude_value": r["latest_magnitude_value"],
                 "magnitude_unit": r["latest_magnitude_unit"],
                 "bbox": [r["min_lon"], r["min_lat"], r["max_lon"], r["max_lat"]],
@@ -2000,7 +2016,6 @@ class Database:
                     {
                         "observed_at": orow["observed_at"],
                         "geom": geom,
-                        "geometry": geom,
                         "magnitude_value": orow["magnitude_value"],
                         "magnitude_unit": orow["magnitude_unit"],
                     }
@@ -2038,7 +2053,6 @@ class Database:
                 )
 
         articles = self.get_articles_for_event(event_id)
-        latest_geom = json.loads(r["latest_geom_json"])
         result = {
             "id": r["id"],
             "title": r["title"],
@@ -2050,7 +2064,6 @@ class Database:
             "last_updated_at": r["last_updated_at"],
             "observed_at": r["latest_observed_at"],
             "latest_observed_at": r["latest_observed_at"],
-            "geometry": latest_geom,
             "magnitude_value": r["latest_magnitude_value"],
             "magnitude_unit": r["latest_magnitude_unit"],
             "bbox": [r["min_lon"], r["min_lat"], r["max_lon"], r["max_lat"]],
@@ -2084,65 +2097,6 @@ class Database:
                     (event_id,),
                 )
                 rows = cur.fetchall()
-                has_legacy_dead_url = any(
-                    "-satellite-report" in (r["original_url"] or "")
-                    or "apnews.com/article/" in (r["original_url"] or "")
-                    or "earthobservatory.nasa.gov/IOTD/" in (r["original_url"] or "")
-                    or "example.org/" in (r["original_url"] or "")
-                    for r in rows
-                )
-                if not rows or has_legacy_dead_url:
-                    cur.execute(
-                        "SELECT id, title, category, latest_observed_at FROM event WHERE id = %s",
-                        (event_id,),
-                    )
-                    ev_row = cur.fetchone()
-                    if ev_row:
-                        cur.execute(
-                            """
-                            SELECT cp.name
-                            FROM event_country ec
-                            JOIN country_profile cp ON ec.iso_a3 = cp.iso_a3
-                            WHERE ec.event_id = %s AND ec.iso_a3 <> '-99'
-                            ORDER BY ec.match_method ASC, cp.name ASC
-                            """,
-                            (event_id,),
-                        )
-                        country_names = [cr["name"] for cr in cur.fetchall()]
-                        obs_dates = [_to_iso_utc(ev_row["latest_observed_at"]) or ""]
-                        cur.execute("DELETE FROM article_match WHERE event_id = %s", (event_id,))
-                        curated = _build_curated_fallback_articles(
-                            event_id=ev_row["id"],
-                            event_title=ev_row["title"],
-                            event_category=ev_row["category"],
-                            country_names=country_names,
-                            event_dates=obs_dates,
-                        )
-                        scored = score_and_rank_articles(
-                            articles=curated,
-                            event_title=ev_row["title"],
-                            event_category=ev_row["category"],
-                            country_names=country_names,
-                            event_dates=obs_dates,
-                            min_score=25,
-                        )
-                        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        self._upsert_scored_articles_pg(cur, event_id, scored, now_iso)
-                        cur.execute(
-                            """
-                            SELECT
-                                a.canonical_url, a.original_url, a.title, a.description,
-                                a.publisher, a.published_at, a.retrieved_at,
-                                am.score, am.confidence_label, am.match_reasons, am.algorithm_version
-                            FROM article_match am
-                            JOIN article a ON am.article_url = a.canonical_url
-                            WHERE am.event_id = %s
-                            ORDER BY am.score DESC, a.published_at DESC
-                            """,
-                            (event_id,),
-                        )
-                        rows = cur.fetchall()
-
                 arts = [
                     {
                         "canonical_url": r["canonical_url"],
@@ -2177,64 +2131,6 @@ class Database:
                 """,
                 (event_id,),
             ).fetchall()
-
-            has_legacy_dead_url = any(
-                "-satellite-report" in (r["original_url"] or "")
-                or "apnews.com/article/" in (r["original_url"] or "")
-                or "earthobservatory.nasa.gov/IOTD/" in (r["original_url"] or "")
-                or "example.org/" in (r["original_url"] or "")
-                for r in rows
-            )
-
-            if not rows or has_legacy_dead_url:
-                ev_row = conn.execute(
-                    "SELECT id, title, category, latest_observed_at FROM event WHERE id = ?",
-                    (event_id,),
-                ).fetchone()
-                if ev_row:
-                    c_rows = conn.execute(
-                        """
-                        SELECT cp.name
-                        FROM event_country ec
-                        JOIN country_profile cp ON ec.iso_a3 = cp.iso_a3
-                        WHERE ec.event_id = ? AND ec.iso_a3 <> '-99'
-                        ORDER BY ec.match_method ASC, cp.name ASC
-                        """,
-                        (event_id,),
-                    ).fetchall()
-                    country_names = [cr["name"] for cr in c_rows]
-                    obs_dates = [ev_row["latest_observed_at"]]
-                    conn.execute("DELETE FROM article_match WHERE event_id = ?", (event_id,))
-                    curated = _build_curated_fallback_articles(
-                        event_id=ev_row["id"],
-                        event_title=ev_row["title"],
-                        event_category=ev_row["category"],
-                        country_names=country_names,
-                        event_dates=obs_dates,
-                    )
-                    scored = score_and_rank_articles(
-                        articles=curated,
-                        event_title=ev_row["title"],
-                        event_category=ev_row["category"],
-                        country_names=country_names,
-                        event_dates=obs_dates,
-                        min_score=25,
-                    )
-                    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    self._upsert_scored_articles_in_tx(conn, event_id, scored, now_iso)
-                    rows = conn.execute(
-                        """
-                        SELECT
-                            a.canonical_url, a.original_url, a.title, a.description,
-                            a.publisher, a.published_at, a.retrieved_at,
-                            am.score, am.confidence_label, am.match_reasons_json, am.algorithm_version
-                        FROM article_match am
-                        JOIN article a ON am.article_url = a.canonical_url
-                        WHERE am.event_id = ?
-                        ORDER BY am.score DESC, a.published_at DESC
-                        """,
-                        (event_id,),
-                    ).fetchall()
 
             arts = [
                 {
