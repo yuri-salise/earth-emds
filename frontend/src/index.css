@@ -1837,6 +1837,11 @@ input {
     align-items: flex-start;
   }
 
+  /* In a column the desktop 300px basis would become height */
+  .header-brand {
+    flex: none;
+  }
+
   .workspace-main {
     flex-direction: column-reverse;
     overflow: visible;
