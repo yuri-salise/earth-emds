@@ -1,6 +1,6 @@
 # EARTH EMDS — Earth Event & Disaster Monitoring System
 
-An integrated, open-access situational monitoring and educational web platform that unifies live **NASA EONET v3** satellite hazard telemetry, **Natural Earth Admin 0** spatial country resolution, **REST Countries v3.1** macro-level demographics, and transparent rule-based **NewsAPI v2** media discovery on an interactive **On-Demand 3D Virtual Globe** and keyboard-accessible command console.
+An integrated, open-access situational monitoring and educational web platform that unifies live **NASA EONET v3** natural hazard records, **Natural Earth Admin 0** spatial country resolution, **REST Countries v5** macro-level demographics (with a bundled reference set), and transparent rule-based **NewsAPI v2** media discovery on an interactive **On-Demand 3D Virtual Globe** and keyboard-accessible command console.
 
 > **Educational & Informational Use Boundary**
 > This platform is strictly an informational monitoring and educational learning system. It is **not** an emergency alerting, disaster prediction, casualty estimation, evacuation routing, or incident command service.
@@ -27,13 +27,13 @@ An integrated, open-access situational monitoring and educational web platform t
 
 ## Key Capabilities
 
-- **Multi-Geometry Satellite Telemetry (NASA EONET v3):** Concurrently ingests open and recent closed natural hazard events (`Point`, `LineString`, and `Polygon` in WGS 84 `[lon, lat]`), preserving full chronological observation histories without duplicates via idempotent upserts.
+- **Multi-Geometry Satellite Telemetry (NASA EONET v3):** Concurrently ingests open and recent closed events in five hazard categories (`Point`, `LineString`, and `Polygon` in WGS 84 `[lon, lat]`), preserving full chronological observation histories without duplicates via idempotent upserts.
 - **Zero-Dependency On-Demand 3D Virtual Globe:** Custom HTML5 Canvas orthographic 3D globe rendering Natural Earth 50m/110m landmasses, inland lakes, biome palettes, graticule lines, storm tracks, and hazard perimeters. Renders frames strictly on camera movement or state change (~0% idle GPU) and code-splits into an async chunk (`React.lazy`) for fast initial page load.
 - **1-Click Lite Mode (Zero-GPU Fallback):** Unmounts the 3D canvas on demand for low-spec hardware, expanding into a high-contrast 2D tactical grid while retaining every filter, detail drawer, and keyboard workflow.
-- **Server-Side Spatial Country Resolution:** Resolves hazard geometries to sovereign ISO-3 country profiles via exact polygon containment (`intersects`) with a latitude-compensated `100 km` offshore coastal proximity fallback (`coastal_proximity`), strictly omitting unresolved `iso_a3 = '-99'` territories and cleanly labeling open-ocean events.
+- **Server-Side Spatial Country Resolution:** Resolves hazard geometries to 210 ISO-3 countries and territories via polygon containment (`intersects`) with a latitude-compensated `100 km` proximity fallback (`coastal_proximity`), omitting unresolved `iso_a3 = '-99'` territories. Boundaries are generalized (Natural Earth 1:50m/1:110m), so very small islands may go unmatched.
 - **Explainable News Coverage (`algorithm_version = v1`):** Deduplicates candidate articles by canonical URL (stripping tracking parameters such as `utm_*`, `fbclid`, `gclid`), scores them deterministically from `0–100`, and displays human-readable match evidence chips alongside every article.
-- **Resilient Cached Snapshots:** Upstream timeouts, `5xx` errors, or NewsAPI daily quota limits never blank the interface; persisted snapshots and explicit provider sync freshness timestamps keep exploration uninterrupted.
-- **Deep-Linkable State & Responsive UI:** Core search, category, status, and date filters synchronize with URL query parameters; layout adapts smoothly across desktop (`1440px+`), tablet, and mobile (`390px`) viewports.
+- **Resilient Cached Snapshots:** Upstream timeouts, `5xx` errors, or NewsAPI daily quota limits never blank the interface; persisted records, a bundled snapshot of real EONET events, and honest per-provider sync outcomes keep exploration uninterrupted.
+- **Deep-Linkable State & Responsive UI:** Search, category, status, and date filters synchronize with URL query parameters; layout adapts smoothly across desktop (`1440px+`), tablet, and mobile (`390px`) viewports.
 
 ---
 
@@ -43,7 +43,7 @@ An integrated, open-access situational monitoring and educational web platform t
 flowchart LR
     subgraph Upstream["External Data Providers"]
         EONET["NASA EONET v3\n(Keyless Satellite Hazards)"]
-        RC["REST Countries v3.1\n(Keyless Demographics)"]
+        RC["REST Countries v5\n(Keyed, Bundled Fallback)"]
         NEWS["NewsAPI v2 / Google News RSS\n(Budgeted Contextual News)"]
         NE["Natural Earth Admin 0\n(Local Boundary Dataset)"]
     end
@@ -53,7 +53,7 @@ flowchart LR
         SYNC["Async Sync Worker\n(10-min EONET poll + on-demand)"]
         SPATIAL["Spatial Resolver\n(Intersects + 100km Coastal)"]
         SCORER["Rule-Based Scorer v1\n(Explainable Evidence)"]
-        DB[("PostGIS 16 Spatial Store\n(SQLite WAL Fallback)")]
+        DB[("PostgreSQL 16 + PostGIS 3.4\n(SQLite WAL Fallback)")]
         REDIS[("Redis 7 Cache & Quota\n(In-Memory Fallback)")]
     end
 
@@ -88,8 +88,8 @@ flowchart LR
 | **Frontend** | React 18.3, TypeScript 5.6, Vite 5.4, Custom On-Demand 3D HTML5 Canvas Globe, Web Audio API (`SoundFX`), CSS Custom Properties (`color-scheme: dark`) |
 | **Backend** | Python 3.10+ / 3.11, FastAPI, Uvicorn, Pydantic v2 & `pydantic-settings`, `psycopg2-binary`, `redis`, `httpx`, `defusedxml` |
 | **Data & Caching** | PostgreSQL 16 + PostGIS 3.4 pooled spatial engine (`backend/sql/init_postgis.sql`) with automatic SQLite WAL fallback (`backend/app/db.py`), Redis 7 TTL response cache + sync state + NewsAPI quota store (`backend/app/cache.py`) |
-| **Testing & QA** | `pytest`, `pytest-asyncio` (43 tests), Vitest 2.1, React Testing Library (12 tests), Playwright 1.49 (3 Chromium E2E specs) |
-| **Containerization** | Multi-stage non-root Dockerfiles (UID `10001` app/web, UID `999` Redis), Nginx 1.27 Alpine SPA runtime, hardened Docker Compose (`read_only`, `cap_drop: ALL`, isolated bridge networks) |
+| **Testing & QA** | `pytest`, `pytest-asyncio` (65 tests), Vitest 2.1, React Testing Library (13 tests), Playwright 1.49 (3 Chromium E2E specs) |
+| **Containerization** | Multi-stage non-root Dockerfiles (UID `10001` app/web, UID `999` Redis), Nginx 1.27 Alpine SPA runtime, Docker Compose with `read_only` app/web containers, `cap_drop: ALL` on all but PostGIS, and separate bridge networks |
 
 ---
 
@@ -97,12 +97,13 @@ flowchart LR
 
 ### 1. Spatial Country Matching & Macro Demographics
 - All geometries are validated in **WGS 84 `[longitude, latitude]`** (`EPSG:4326`, RFC 7946).
-- In PostGIS mode, exact containment (`ST_Intersects`) runs first against GIST-indexed Natural Earth MultiPolygons, with offshore observations falling back to spheroidal geography `ST_DWithin` (`<= 100 km`); in standalone SQLite mode, equivalent ray-casting containment and `cos(latitude)`-compensated haversine segment projection resolve high-latitude coastlines (e.g., Iceland, Alaska, Norway) identically.
+- In PostGIS mode, exact containment (`ST_Intersects`) runs first against GIST-indexed Natural Earth MultiPolygons, with uncontained observations falling back to spheroidal geography `ST_DWithin` (`<= 100 km`); in standalone SQLite mode, equivalent ray-casting containment and `cos(latitude)`-compensated haversine segment projection apply the same rules.
 - Unresolved administrative territories (`iso_a3 = '-99'`) are excluded across boundaries, profiles, and API responses.
+- Population and area come from REST Countries v5 when `REST_COUNTRIES_API_KEY` is set, otherwise from a bundled reference set for 62 countries; other countries show the figures as not available. (The keyless v3.1 API was shut down by its provider.)
 - National population density is computed strictly as `round(population / area_sq_km)` (returning `null` when `area_sq_km <= 0` or missing) and labeled **`National Average (X people/km²)`** to prevent confusion with local hazard-zone exposure.
 
 ### 2. Explainable News Scoring Rubric (`algorithm_version = "v1"`)
-Every candidate article from NewsAPI v2 (within the configurable daily budget, default `90/day`), Google News RSS (`<pubDate>` parsed to UTC ISO-8601), or curated dispatch fallbacks is deduplicated by canonical URL and scored transparently out of `100`:
+Every candidate article from NewsAPI v2 (within the configurable daily budget, default `90/day`), or Google News RSS (`<pubDate>` parsed to UTC ISO-8601) is deduplicated by canonical URL and scored transparently out of `100`:
 
 | Signal | Weight | Rule |
 | :--- | :---: | :--- |
@@ -112,7 +113,8 @@ Every candidate article from NewsAPI v2 (within the configurable daily budget, d
 | **Temporal Window** | `+15` | Article `published_at` falls within `±7 days` of an event observation timestamp |
 
 - **Confidence tiers:** `>= 70` **Strong** · `45–69` **Moderate** · `25–44` **Weak** · `< 25` **Discarded**.
-- Events are enriched selectively on discovery (`news_enriched_on_open`) and on closure (`news_enriched_on_close`) to conserve Developer-tier NewsAPI quota.
+- RSS is used when the key is missing, the budget is spent, or NewsAPI fails. Events without a matching article show an empty list; no links are generated.
+- Up to 20 events per sync are enriched selectively on discovery (`news_enriched_on_open`) and on closure (`news_enriched_on_close`) to conserve Developer-tier NewsAPI quota.
 
 ---
 
@@ -125,10 +127,10 @@ Every candidate article from NewsAPI v2 (within the configurable daily budget, d
 
 ### Option A: Local Development (Recommended)
 
-1. **Configure environment variables** (optional — 4 of 5 sources are keyless and NewsAPI falls back cleanly to keyless RSS + curated links):
+1. **Configure environment variables** (optional — EONET and Natural Earth are keyless, NewsAPI falls back to keyless RSS, and REST Countries falls back to bundled profiles):
    ```bash
    cp .env.example .env
-   # Optionally paste your free NewsAPI v2 key into NEWSAPI_KEY in .env
+   # Optionally set NEWSAPI_KEY and REST_COUNTRIES_API_KEY in .env
    ```
 
 2. **Start the FastAPI backend (`http://127.0.0.1:8000`):**
@@ -157,7 +159,7 @@ docker compose up --build
 
 - **Frontend (Nginx 1.27):** `http://localhost:3000`
 - **Backend API (FastAPI):** `http://localhost:8000/api/v1/health`
-- **Internal services:** `db` (PostGIS 16) and `redis` (Redis 7) remain isolated on `backend_net` with no host ports exposed.
+- **Internal services:** `db` (PostgreSQL 16 + PostGIS 3.4) and `redis` (Redis 7) remain isolated on `backend_net` with no host ports exposed.
 
 ---
 
@@ -167,17 +169,19 @@ All secrets stay strictly server-side in `.env` (never committed; see `.env.exam
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `NEWSAPI_KEY` | `""` | Optional NewsAPI v2 key (`https://newsapi.org/register`). When unset or placeholder, uses keyless Google News RSS + curated links. |
+| `NEWSAPI_KEY` | `""` | Optional NewsAPI v2 key (`https://newsapi.org/register`). When unset or placeholder, uses keyless Google News RSS. |
 | `NEWSAPI_BASE_URL` | `https://newsapi.org/v2` | NewsAPI v2 base endpoint. |
 | `NEWSAPI_DAILY_BUDGET` | `90` | Daily NewsAPI request cap (`1–1000`, keeping a 10-request reserve on the 100 req/day free tier). |
 | `EONET_BASE_URL` | `https://eonet.gsfc.nasa.gov/api/v3` | NASA EONET v3 API base URL (keyless). |
 | `EONET_POLL_INTERVAL_SECONDS` | `600` | Background polling interval in seconds (default 10 minutes, minimum 30s). |
-| `EONET_CLOSED_LIMIT` | `50` | Maximum recent closed events fetched per sync (`1–500`). |
-| `REST_COUNTRIES_BASE_URL` | `https://restcountries.com/v3.1` | REST Countries v3.1 endpoint (keyless). |
-| `DATABASE_URL` | `sqlite:///earth_emds.db` | Database URL (`postgresql://...` in Docker Compose for PostGIS 16; automatic SQLite WAL fallback locally). |
+| `EONET_CLOSED_LIMIT` | `50` | Maximum recent closed events fetched per sync (`1–500`), divided evenly over the five categories. |
+| `REST_COUNTRIES_BASE_URL` | `https://api.restcountries.com/countries/v5` | REST Countries v5 endpoint. |
+| `REST_COUNTRIES_API_KEY` | `""` | Optional REST Countries key (`https://restcountries.com`), used at most once a day. When unset, the bundled 62-country profiles are used. |
+| `DATABASE_URL` | `sqlite:///earth_emds.db` | Database URL (`postgresql://...` in Docker Compose for PostgreSQL 16 + PostGIS 3.4; automatic SQLite WAL fallback locally). |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis URL for TTL response caching, cross-container sync state, and NewsAPI quota tracking (in-memory fallback). |
 | `CACHE_TTL_SECONDS` | `300` | Redis response cache time-to-live in seconds (invalidated immediately on writes via generation counter). |
 | `FRONTEND_ORIGIN` | `http://localhost:3000` | Allowed CORS origin alongside local dev origins (`localhost`/`127.0.0.1` ports `3000` and `5173`). |
+| `ENABLE_BACKGROUND_WORKER` | `true` (`false` on Vercel) | Runs the sync loop inside the API process; Docker Compose sets `false` because the worker container runs it. |
 | `RATE_LIMIT_PER_MINUTE` | `120` | Sliding-window per-IP request ceiling (enforced floor of `30/min`). |
 | `VITE_API_BASE_URL` | `http://127.0.0.1:8000/api/v1` | Frontend build/runtime API base URL. |
 
@@ -189,11 +193,11 @@ Base path: `/api/v1`
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/health` | Returns service status (`ok`/`degraded`), `cache_freshness`, `last_updated_at`, per-provider latest sync status (`providers`), `database` (`postgis`/`sqlite_wal` + counts), `cache` (`redis` state), `newsapi_budget`, and `sync_runs`. |
+| `GET` | `/api/v1/health` | Returns service status (`ok`/`degraded`; degraded when an EONET request failed or no events are stored), `cache_freshness`, `last_updated_at`, per-provider latest sync status (`providers`), `database` (`postgis`/`sqlite_wal` + counts), `cache` (`redis` state), `newsapi_budget`, and `sync_runs`. |
 | `GET` | `/api/v1/events` | Paginated, filtered hazard list with countries, observations, `total`, `next_cursor`, `cache_freshness`, and mandatory `disclaimers`. |
 | `GET` | `/api/v1/events/{event_id}` | Full hazard detail including observation history, matched country profiles, and ranked scored articles (`404` if not found). |
 | `GET` | `/api/v1/events/{event_id}/articles` | Ranked rule-based news matches (`algorithm_version: "v1"`) with numerical scores, confidence labels, and `match_reasons`. |
-| `POST` | `/api/v1/sync` | Serialized (`asyncio.Lock`) on-demand synchronization trigger. Supports `?offline=true` for offline/seeded verification. |
+| `POST` | `/api/v1/sync` | Serialized (`asyncio.Lock`) on-demand synchronization trigger. `?offline=true` reloads the bundled EONET snapshot instead of calling providers. |
 
 ### Query Parameters for `GET /api/v1/events`
 
@@ -229,14 +233,14 @@ Additional accessibility measures: paired SVG icons + colorblind-safe badges on 
 
 ## Testing & Verification
 
-### Backend Unit, Contract, Integration & Benchmark Suite (`43 tests`)
+### Backend Unit, Contract, Integration & Benchmark Suite (`65 tests`)
 ```bash
 cd backend
 pytest -v
 ```
-Covers EONET/REST Countries/NewsAPI adapters, live PostGIS `ST_Intersects`/`ST_DWithin`/`ST_MakeEnvelope` + Redis cache/quota persistence, high-latitude spatial containment & coastal proximity, category-strict news scoring, URL canonicalization, SQL wildcard escaping, secret isolation, security headers, and a **2,000-event spatial bbox + filter benchmark (`< 2.0s`)**.
+Covers EONET/REST Countries/news adapters including simulated timeouts, `5xx` and `429`, live PostGIS `ST_Intersects`/`ST_DWithin`/`ST_MakeEnvelope` + Redis cache/quota persistence, high-latitude spatial containment & coastal proximity, category-strict news scoring, URL canonicalization, SQL wildcard escaping, secret isolation, security headers, and a **2,000-event spatial bbox + filter benchmark (`< 2.0s`)**. One test needs live PostGIS and Redis (`TEST_POSTGRES_URL`, `TEST_REDIS_URL`) and is skipped otherwise.
 
-### Frontend Unit & Component Suite (`12 tests`)
+### Frontend Unit & Component Suite (`13 tests`)
 ```bash
 cd frontend
 npm test
@@ -248,23 +252,23 @@ Covers deterministic filtering, ascending-to-descending observation chronology, 
 cd frontend
 npm run build
 ```
-Produces a code-split bundle separating the core app (`~213 kB` raw / `~65 kB` gzip) from the lazy-loaded `GlobeCanvas` + Natural Earth cartography chunk (`~363 kB` raw / `~108 kB` gzip).
+Produces a code-split bundle separating the core app (`~260 kB` raw / `~73 kB` gzip) from the lazy-loaded `GlobeCanvas` + Natural Earth cartography chunk (`~363 kB` raw / `~108 kB` gzip).
 
 ### End-to-End Browser Tests (Playwright Chromium — `3 specs`)
 ```bash
 cd frontend
 npm run test:e2e
 ```
-Verifies keyboard-only accessibility & disclaimers (`e2e/accessibility.spec.ts`), full 3D exploration/filtering/Lite Mode flow (`e2e/exploration.spec.ts`), and upstream outage fallback & secret isolation (`e2e/resilience.spec.ts`).
+Verifies keyboard-only accessibility & disclaimers (`e2e/accessibility.spec.ts`), full 3D exploration/filtering/Lite Mode flow (`e2e/exploration.spec.ts`), and the degraded-state banner & secret isolation (`e2e/resilience.spec.ts`).
 
 ---
 
 ## Security & Resilience
 
-- **HTTP Security Headers:** Both FastAPI and Nginx enforce `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and strict `Content-Security-Policy`.
+- **HTTP Security Headers:** FastAPI (including `429` responses) and Nginx send `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Content-Security-Policy`.
 - **Rate Limiting & Sync Serialization:** Sliding-window per-IP rate limiter with stale-bucket eviction (`OPTIONS` preflight exempt) and `asyncio.Lock` serialization on `POST /api/v1/sync`.
 - **Safe External Linking & XML Parsing:** External links validate `http:`/`https:` schemes via `safeExternalUrl` and enforce `target="_blank" rel="noopener noreferrer"`; RSS feeds are parsed safely via `defusedxml`.
-- **Secret Isolation & Git Guardrails:** `.env` is gitignored and validated by `.githooks/pre-commit`; no upstream API keys or DB credentials are ever serialized to browser responses.
+- **Secret Isolation & Git Guardrails:** `.env` is gitignored and validated by `.githooks/pre-commit`; upstream API keys and DB credentials are not serialized to browser responses.
 
 ---
 
@@ -273,8 +277,8 @@ Verifies keyboard-only accessibility & disclaimers (`e2e/accessibility.spec.ts`)
 Displayed persistently in the application footer, inside every Event Detail Drawer section, and via the Data Disclaimers modal:
 
 1. **Satellite Geometry Caveat:** *"Event coordinates and perimeters from NASA EONET v3 are approximate satellite/agency observations and may reflect upstream reporting delays. Do not use for local emergency navigation."*
-2. **National Population Density Caveat:** *"Population density is a national macro-level average calculated from REST Countries v3.1 (National Population ÷ Total Land Area in km²) and does not measure local population exposure inside the hazard footprint."*
-3. **Contextual News Matching Caveat:** *"News articles from NewsAPI v2 are matched contextually by hazard keywords, country/place names, and publication dates—not by verified GPS coordinates inside the disaster area."*
+2. **National Population Density Caveat:** *"Population density is a national macro-level average calculated from REST Countries v5 or bundled reference figures (National Population ÷ Total Land Area in km²) and does not measure local population exposure inside the hazard footprint."*
+3. **Contextual News Matching Caveat:** *"News articles from NewsAPI v2 or Google News RSS are matched contextually by hazard keywords, country/place names, and publication dates—not by verified GPS coordinates inside the disaster area."*
 
 ---
 
@@ -285,24 +289,24 @@ earth-emds/
 ├── backend/
 │   ├── app/
 │   │   ├── adapters/          # eonet.py, rest_countries.py, newsapi.py
-│   │   ├── data/              # ne_admin0_countries.json (Natural Earth Admin 0)
+│   │   ├── data/              # ne_admin0_countries.json, eonet_snapshot.json (real EONET events)
 │   │   ├── services/          # normalizer.py, spatial.py, demographics.py, scorer.py
 │   │   ├── worker/            # Background polling entrypoint (python -m app.worker)
 │   │   ├── cache.py           # Generation-versioned Redis TTL cache & sync state
 │   │   ├── config.py          # Pydantic Settings + mandatory disclaimers
-│   │   ├── db.py              # Pooled PostGIS 16 + SQLite WAL engine & live sync pipeline
+│   │   ├── db.py              # Pooled PostGIS + SQLite WAL engine & live sync pipeline
 │   │   └── main.py            # FastAPI app, CORS, rate limiter, /api/v1/* routes
 │   ├── sql/                   # PostgreSQL + PostGIS DDL (init_postgis.sql) & DBML (db.dbml)
-│   ├── tests/                 # unit/, contract/, integration/ (43 pytest cases)
+│   ├── tests/                 # unit/, contract/, integration/ (65 pytest cases)
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── frontend/
 │   ├── e2e/                   # Playwright E2E specs (accessibility, exploration, resilience)
 │   ├── src/
-│   │   ├── api/               # client.ts (AbortController, normalizers) & fallbackData.ts
+│   │   ├── api/               # client.ts, fallbackData.ts & fallbackEvents.json
 │   │   ├── components/        # Header, FilterBar, EventSidebarList, GlobeCanvas,
 │   │   │                      # EventDetailDrawer, CountryCard, ArticleList, FreshnessBanner
-│   │   ├── test/              # Vitest + RTL suite (12 tests)
+│   │   ├── test/              # Vitest + RTL suite (13 tests) & synthetic fixtures
 │   │   ├── types/             # domain.ts TypeScript interfaces
 │   │   ├── utils/             # categories.tsx, soundFx.ts, worldLandmarks.ts
 │   │   ├── App.tsx
