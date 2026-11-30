@@ -259,13 +259,13 @@ export const EventDetailDrawer: React.FC<EventDetailDrawerProps> = React.memo(({
             <h3 id="drawer-country-heading" className="drawer-section-title">
               Country Context
             </h3>
-            <span className="section-source-tag mono-text">REST Countries v3.1</span>
+            <span className="section-source-tag mono-text">REST Countries</span>
           </div>
 
           {event.countries.length === 0 ? (
             <div className="open-ocean-card" data-testid="no-country-matches-card">
               <div className="open-ocean-title">No Sovereign Country Profile Matched</div>
-              <p>Open-ocean event outside the 100 km coastal buffer.</p>
+              <p>No mapped country contains this event or lies within 100 km of it.</p>
             </div>
           ) : (
             <div className="countries-stack" data-testid="matched-countries-list">
@@ -281,8 +281,8 @@ export const EventDetailDrawer: React.FC<EventDetailDrawerProps> = React.memo(({
             role="note"
             data-testid="disclaimer-national-density"
           >
-            Density is a national macro-level average calculated from REST Countries v3.1, not local
-            hazard exposure.
+            Density is a national macro-level average calculated from REST Countries v5 or bundled
+            reference figures, not local hazard exposure.
           </p>
         </section>
 

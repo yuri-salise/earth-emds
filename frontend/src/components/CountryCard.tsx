@@ -83,7 +83,7 @@ export const CountryCard: React.FC<CountryCardProps> = React.memo(({ country }) 
       </dl>
 
       <div className="country-card-footer mono-text">
-        <span>REST Countries v3.1</span>
+        <span>REST Countries v5 or bundled reference</span>
         <span>{formatUtcTimestamp(country.retrieved_at)}</span>
       </div>
     </div>
