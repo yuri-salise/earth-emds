@@ -9,9 +9,9 @@ COASTAL_BUFFER_KM = 100.0
 
 @lru_cache(maxsize=1)
 def load_admin0_boundaries() -> list[dict]:
-    """Load local Natural Earth Admin 0 (1:10m) reference boundaries, excluding iso_a3 == '-99'."""
+    """Load local Natural Earth Admin 0 (1:50m/1:110m) reference boundaries, excluding iso_a3 == '-99'."""
     raw = json.loads(DATA_PATH.read_text(encoding="utf-8"))
-    dataset_version = raw.get("dataset_version", "ne_10m_admin_0_v5.1.1")
+    dataset_version = raw["dataset_version"]
     valid: list[dict] = []
     for feat in raw.get("features", []):
         iso3 = (feat.get("iso_a3") or "").strip().upper()
@@ -167,7 +167,7 @@ def resolve_event_countries(
                     break
 
         if point_intersects:
-            # If overlapping schematic polygons match the same point, pick the more specific country
+            # If overlapping polygons (enclaves drawn without holes) match the same point, pick the more specific country
             point_intersects.sort(key=lambda c: c["bbox_area"])
             best = point_intersects[0]
             matches_by_iso[best["iso_a3"]] = {

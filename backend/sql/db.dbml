@@ -8,7 +8,7 @@ Table country_boundary {
   iso_a2 varchar(2)
   name varchar(120) [not null]
   geom "geometry(MultiPolygon, 4326)" [not null]
-  dataset_version varchar(32) [not null, default: 'ne_10m_admin_0_v5.1.1']
+  dataset_version varchar(32) [not null]
 
   indexes {
     geom [name: 'idx_country_boundary_geom', type: gist]

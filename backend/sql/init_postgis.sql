@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS country_boundary (
     iso_a2 VARCHAR(2),
     name VARCHAR(120) NOT NULL,
     geom GEOMETRY(MultiPolygon, 4326) NOT NULL,
-    dataset_version VARCHAR(32) NOT NULL DEFAULT 'ne_10m_admin_0_v5.1.1',
+    dataset_version VARCHAR(32) NOT NULL,
     CONSTRAINT chk_valid_iso_a3 CHECK (iso_a3 <> '-99' AND length(trim(iso_a3)) = 3)
 );
 CREATE INDEX IF NOT EXISTS idx_country_boundary_geom ON country_boundary USING GIST (geom);
