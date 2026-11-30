@@ -407,12 +407,6 @@ export function formatWgs84([lon, lat]: [number, number]): string {
   return `${Math.abs(lat).toFixed(2)}°${latDir}, ${Math.abs(lon).toFixed(2)}°${lonDir} [${lon.toFixed(2)}, ${lat.toFixed(2)}]`;
 }
 
-export function formatCompactWgs84([lon, lat]: [number, number]): string {
-  const latDir = lat >= 0 ? 'N' : 'S';
-  const lonDir = lon >= 0 ? 'E' : 'W';
-  return `${Math.abs(lat).toFixed(2)}°${latDir}, ${Math.abs(lon).toFixed(2)}°${lonDir}`;
-}
-
 const UTC_DATE_FORMATTER = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'UTC',
   year: 'numeric',

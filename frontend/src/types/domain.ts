@@ -1,13 +1,3 @@
-export type HazardCategoryId =
-  | 'wildfires'
-  | 'severeStorms'
-  | 'volcanoes'
-  | 'floods'
-  | 'seaLakeIce'
-  | 'earthquakes'
-  | 'landslides'
-  | 'drought';
-
 export interface GeoJsonPoint {
   type: 'Point';
   coordinates: [number, number]; // WGS 84 [lon, lat]
