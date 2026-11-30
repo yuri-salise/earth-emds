@@ -7,7 +7,7 @@ import {
   filterEventsClientSide,
   triggerBackendSync,
 } from './api/client';
-import { FALLBACK_EVENTS, FALLBACK_HEALTH } from './api/fallbackData';
+import { FALLBACK_HEALTH } from './api/fallbackData';
 import { EventDetailDrawer } from './components/EventDetailDrawer';
 import { EventSidebarList } from './components/EventSidebarList';
 import { FilterBar } from './components/FilterBar';
@@ -53,12 +53,12 @@ function readInitialFiltersFromUrl(): EventFilters {
 
 export const App: React.FC = () => {
   const [filters, setFilters] = useState<EventFilters>(readInitialFiltersFromUrl);
-  const [events, setEvents] = useState<HazardEvent[]>(FALLBACK_EVENTS);
-  const [totalCount, setTotalCount] = useState<number>(FALLBACK_EVENTS.length);
-  const [allEvents, setAllEvents] = useState<HazardEvent[]>(FALLBACK_EVENTS);
+  const [events, setEvents] = useState<HazardEvent[]>([]);
+  const [totalCount, setTotalCount] = useState<number>(0);
+  const [allEvents, setAllEvents] = useState<HazardEvent[]>([]);
   const [health, setHealth] = useState<HealthStatus>(FALLBACK_HEALTH);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string>(FALLBACK_HEALTH.last_updated_at);
-  const [isLoadingEvents, setIsLoadingEvents] = useState<boolean>(false);
+  const [isLoadingEvents, setIsLoadingEvents] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
 
   const [selectedEvent, setSelectedEvent] = useState<HazardEvent | null>(null);
@@ -69,7 +69,7 @@ export const App: React.FC = () => {
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => soundFx.isEnabled());
   const [showDisclaimersModal, setShowDisclaimersModal] = useState<boolean>(false);
 
-  const allEventsRef = useRef<HazardEvent[]>(FALLBACK_EVENTS);
+  const allEventsRef = useRef<HazardEvent[]>([]);
   const hasInitialLoadedRef = useRef<boolean>(false);
   const eventsAbortRef = useRef<AbortController | null>(null);
   const eventsReqIdRef = useRef<number>(0);
@@ -368,6 +368,7 @@ export const App: React.FC = () => {
       />
 
       <FreshnessBanner
+        isLoading={isLoadingEvents}
         health={health}
         showDisclaimersModal={showDisclaimersModal}
         onCloseDisclaimers={handleCloseDisclaimers}
@@ -391,7 +392,7 @@ export const App: React.FC = () => {
           selectedEvent={selectedEvent}
           onSelectEvent={handleSelectEvent}
           onResetFilters={handleResetFilters}
-          isLoading={isLoadingEvents}
+        isLoading={isLoadingEvents}
           liteMode={liteMode}
         />
 
@@ -453,7 +454,7 @@ export const App: React.FC = () => {
             className="footer-caveat-link"
             onClick={handleToggleDisclaimersModal}
             data-testid="footer-caveat-density"
-            title="REST Countries v3.1 density is a national macro-level average, not local disaster-zone exposure."
+            title="Density is a national macro-level average, not local disaster-zone exposure."
           >
             National Population Density Caveat
           </button>
@@ -465,7 +466,7 @@ export const App: React.FC = () => {
             className="footer-caveat-link"
             onClick={handleToggleDisclaimersModal}
             data-testid="footer-caveat-news"
-            title="NewsAPI v2 articles are matched contextually by keywords, country names, and dates—not GPS coordinates."
+            title="NewsAPI v2 and Google News RSS articles are matched contextually by keywords, country names, and dates—not GPS coordinates."
           >
             Contextual News Matching Caveat
           </button>

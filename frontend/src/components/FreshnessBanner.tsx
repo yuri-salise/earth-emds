@@ -3,12 +3,14 @@ import { HealthStatus } from '../types/domain';
 import { formatUtcTimestamp } from '../utils/categories';
 
 interface FreshnessBannerProps {
+  isLoading: boolean;
   health: HealthStatus;
   showDisclaimersModal: boolean;
   onCloseDisclaimers: () => void;
 }
 
 export const FreshnessBanner: React.FC<FreshnessBannerProps> = React.memo(({
+  isLoading,
   health,
   showDisclaimersModal,
   onCloseDisclaimers,
@@ -35,10 +37,11 @@ export const FreshnessBanner: React.FC<FreshnessBannerProps> = React.memo(({
   }, [showDisclaimersModal, onCloseDisclaimers]);
 
   const isFallback =
-    health.cache_freshness === 'cached_fallback' ||
-    health.cache_freshness === 'stale' ||
-    health.status === 'degraded' ||
-    health.providers?.newsapi?.outcome === 'rate_limited';
+    !isLoading &&
+    (health.cache_freshness === 'cached_fallback' ||
+      health.cache_freshness === 'stale' ||
+      health.status === 'degraded' ||
+      health.providers?.newsapi?.outcome === 'rate_limited');
 
   return (
     <>
@@ -119,22 +122,22 @@ export const FreshnessBanner: React.FC<FreshnessBannerProps> = React.memo(({
 
                 <div className="disclaimer-box">
                   <div className="disclaimer-box-title">
-                    2. National Population Density Caveat (REST Countries v3.1)
+                    2. National Population Density Caveat
                   </div>
                   <p>
                     Population density is a national macro-level average calculated from REST
-                    Countries v3.1 (National Population ÷ Total Land Area in km²) and does not
-                    measure local population exposure inside the hazard footprint.
+                    Countries v5 or bundled reference figures (National Population ÷ Total Land Area
+                    in km²) and does not measure local population exposure inside the hazard footprint.
                   </p>
                 </div>
 
                 <div className="disclaimer-box">
                   <div className="disclaimer-box-title">
-                    3. Contextual News Matching Caveat (NewsAPI v2)
+                    3. Contextual News Matching Caveat
                   </div>
                   <p>
-                    News articles from NewsAPI v2 are matched contextually by hazard keywords,
-                    country/place names, and publication dates—not by verified GPS coordinates
+                    News articles from NewsAPI v2 or Google News RSS are matched contextually by hazard
+                    keywords, country/place names, and publication dates—not by verified GPS coordinates
                     inside the disaster area.
                   </p>
                 </div>

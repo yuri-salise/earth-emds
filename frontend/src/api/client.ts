@@ -17,7 +17,7 @@ import {
   getLatestObservation,
   isCategoryMatch,
 } from '../utils/categories';
-import { FALLBACK_ARTICLES_BY_EVENT, FALLBACK_EVENTS, FALLBACK_HEALTH } from './fallbackData';
+import { FALLBACK_EVENTS, FALLBACK_HEALTH } from './fallbackData';
 
 const DEFAULT_API_BASE_URL = 'http://127.0.0.1:8000/api/v1';
 
@@ -215,7 +215,7 @@ export function normalizeEvent(raw: unknown): HazardEvent {
 
 export function normalizeArticle(raw: unknown): ScoredArticle {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const score = Number(obj.score ?? 50);
+  const score = Number(obj.score ?? 0);
   const labelRaw = String(obj.confidence_label || '');
   let confidence_label: 'Strong' | 'Moderate' | 'Weak' = 'Moderate';
   if (labelRaw === 'Strong' || labelRaw === 'Moderate' || labelRaw === 'Weak') {
@@ -240,7 +240,7 @@ export function normalizeArticle(raw: unknown): ScoredArticle {
     original_url: original,
     title: String(obj.title || 'Untitled News Report'),
     description: obj.description ? String(obj.description) : null,
-    publisher: String(obj.publisher || obj.source_name || 'Global Press Wire'),
+    publisher: String(obj.publisher || obj.source_name || 'Unknown publisher'),
     published_at: String(obj.published_at || new Date().toISOString()),
     retrieved_at: obj.retrieved_at ? String(obj.retrieved_at) : undefined,
     score,
@@ -457,7 +457,7 @@ export async function fetchEventArticles(
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
-    return FALLBACK_ARTICLES_BY_EVENT[eventId] || [];
+    return [];
   }
 }
 

@@ -7,7 +7,8 @@ import {
   normalizeArticle,
   normalizeEvent,
 } from '../api/client';
-import { FALLBACK_EVENTS } from '../api/fallbackData';
+import { FALLBACK_EVENTS as REAL_SNAPSHOT } from '../api/fallbackData';
+import { FALLBACK_ARTICLES_BY_EVENT, FALLBACK_EVENTS } from './fixtures';
 import App from '../App';
 import { CountryCard } from '../components/CountryCard';
 import { getRepresentativeCoord, safeExternalUrl } from '../utils/categories';
@@ -19,7 +20,19 @@ describe('EARTH EMDS Frontend Application & Components', () => {
     window.history.replaceState(null, '', '/');
     soundFx.setEnabled(true);
     vi.restoreAllMocks();
-    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Simulated offline test mode'));
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      const articles = path.match(/\/events\/([^/]+)\/articles$/);
+      const detail = path.match(/\/events\/([^/]+)$/);
+      const body = articles
+        ? { items: FALLBACK_ARTICLES_BY_EVENT[articles[1]] ?? [] }
+        : detail
+          ? FALLBACK_EVENTS.find((e) => e.id === detail[1])
+          : path.endsWith('/events')
+            ? { items: FALLBACK_EVENTS, total: FALLBACK_EVENTS.length, last_updated_at: '2026-10-14T11:40:00Z' }
+            : { status: 'ok', last_updated_at: '2026-10-14T11:40:00Z' };
+      return new Response(JSON.stringify(body), { status: 200 });
+    });
   });
 
   it('renders open and closed hazard events, header freshness timestamp, and persistent uncertainty disclaimers', async () => {
@@ -51,6 +64,17 @@ describe('EARTH EMDS Frontend Application & Components', () => {
     expect(screen.getByTestId('footer-caveat-news')).toHaveTextContent(
       /Contextual News Matching Caveat/i
     );
+  });
+
+  it('falls back to the bundled snapshot of real EONET events, without articles, when the API is unreachable', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Simulated offline test mode'));
+    render(<App />);
+
+    expect(await screen.findByTestId('freshness-banner')).toHaveTextContent(/Cached Snapshot/i);
+    expect(REAL_SNAPSHOT.every((e) => /^EONET_\d+$/.test(e.id))).toBe(true);
+    fireEvent.click(await screen.findByTestId('event-list-item-EONET_17165'));
+    const drawer = await screen.findByTestId('event-detail-drawer');
+    expect(await within(drawer).findByTestId('no-articles-state')).toBeInTheDocument();
   });
 
   it('filters events deterministically by category, status, and search query', async () => {
@@ -125,7 +149,7 @@ describe('EARTH EMDS Frontend Application & Components', () => {
       /approximate satellite\/agency observations/i
     );
     expect(within(drawer).getByTestId('disclaimer-national-density')).toHaveTextContent(
-      /national macro-level average calculated from REST Countries v3.1/i
+      /national macro-level average calculated from REST Countries v5 or bundled/i
     );
     expect(within(drawer).getByTestId('disclaimer-contextual-news')).toHaveTextContent(
       /matched contextually by hazard keywords/i
