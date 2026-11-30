@@ -1335,12 +1335,12 @@ class Database:
                     WHERE (status = 'open' AND news_enriched_on_open = FALSE)
                        OR (status = 'closed' AND news_enriched_on_close = FALSE)
                     ORDER BY latest_observed_at DESC
-                    LIMIT 20
                     """
                 )
                 target_ids = [r["id"] for r in cur.fetchall()]
                 ev_by_id = {ev["id"]: ev for ev in events}
-                target_events = [ev_by_id[eid] for eid in target_ids if eid in ev_by_id]
+                # Cap after filtering: events that left the feed must not use up the 20 slots
+                target_events = [ev_by_id[eid] for eid in target_ids if eid in ev_by_id][:20]
                 if target_events:
                     t_ids = [ev["id"] for ev in target_events]
                     cur.execute(
@@ -1363,12 +1363,12 @@ class Database:
                     WHERE (status = 'open' AND news_enriched_on_open = 0)
                        OR (status = 'closed' AND news_enriched_on_close = 0)
                     ORDER BY latest_observed_at DESC
-                    LIMIT 20
                     """
                 ).fetchall()
                 target_ids = [r["id"] for r in target_rows]
                 ev_by_id = {ev["id"]: ev for ev in events}
-                target_events = [ev_by_id[eid] for eid in target_ids if eid in ev_by_id]
+                # Cap after filtering: events that left the feed must not use up the 20 slots
+                target_events = [ev_by_id[eid] for eid in target_ids if eid in ev_by_id][:20]
 
                 if target_events:
                     t_ids = [ev["id"] for ev in target_events]

@@ -132,7 +132,7 @@ class TestApiIntegrationAndSecurity:
         assert resp.status_code == 429
         assert resp.headers["X-Content-Type-Options"] == "nosniff"
 
-    def test_event_detail_and_articles_endpoints(self, client, test_db):
+    def test_event_detail_and_articles_endpoints(self, client, test_db, monkeypatch):
         list_resp = client.get("/api/v1/events", params={"q": "Mayon"})
         assert list_resp.status_code == 200
         items = list_resp.json()["items"]
@@ -181,10 +181,35 @@ class TestApiIntegrationAndSecurity:
         not_found = client.get("/api/v1/events/DOES_NOT_EXIST_999999")
         assert not_found.status_code == 404
 
+        # Stored events that left the feed must not block the news queue
+        for i in range(25):
+            test_db.upsert_event_with_observations(
+                {
+                    "id": f"GONE_{i}",
+                    "title": "Left the feed",
+                    "category": "Wildfires",
+                    "status": "open",
+                    "observations": [
+                        {
+                            "observed_at": "2099-01-01T00:00:00Z",
+                            "geom": {"type": "Point", "coordinates": [121.0, 14.0]},
+                        }
+                    ],
+                }
+            )
+        asked = []
+
+        async def fake_news(event_title, **_):
+            asked.append(event_title)
+            return {"outcome": "success", "articles": [], "error_class": None}
+
+        monkeypatch.setattr("app.db.fetch_event_news", fake_news)
+
         # Safe sync trigger endpoint
         sync_resp = client.post("/api/v1/sync", params={"offline": "true"})
         assert sync_resp.status_code == 200
         assert sync_resp.json()["status"] == "completed"
+        assert len(asked) == 20 and "Left the feed" not in asked
 
     def test_idempotent_upserts_preserve_observation_history(self, test_db):
         event_payload = {
