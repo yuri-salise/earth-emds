@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import time
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from app.config import DISCLAIMERS, get_settings
 from app.db import Database
@@ -85,7 +86,7 @@ def create_app(
         version="1.0.0",
         description=(
             "Read-only gateway integrating NASA EONET v3 hazards, Natural Earth Admin 0 "
-            "spatial containment, REST Countries v3.1 demographics, and explainable NewsAPI v2 scoring."
+            "spatial containment, REST Countries v5 demographics, and explainable NewsAPI v2 scoring."
         ),
         lifespan=lifespan,
     )
@@ -108,10 +109,20 @@ def create_app(
         allow_headers=["Accept", "Content-Type"],
     )
 
+    # Flood polygons make event lists large; Vercel rejects responses over 4.5 MB
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+
     # Per-IP sliding window rate limiter + mandatory HTTP security headers
     ip_buckets: dict[str, deque[float]] = defaultdict(deque)
     rate_limit = max(30, settings.rate_limit_per_minute)
     sync_lock = asyncio.Lock()
+
+    def _secure(response: Response) -> Response:
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        return response
 
     @app.middleware("http")
     async def security_and_rate_limit_middleware(request: Request, call_next):
@@ -122,10 +133,12 @@ def create_app(
             while bucket and (now - bucket[0]) > 60.0:
                 bucket.popleft()
             if len(bucket) >= rate_limit:
-                return Response(
-                    content='{"detail":"Rate limit exceeded. Please retry in a minute."}',
-                    status_code=429,
-                    media_type="application/json",
+                return _secure(
+                    Response(
+                        content='{"detail":"Rate limit exceeded. Please retry in a minute."}',
+                        status_code=429,
+                        media_type="application/json",
+                    )
                 )
             bucket.append(now)
             # Evict stale IP buckets to prevent unbounded memory growth
@@ -136,12 +149,7 @@ def create_app(
                 for ip in stale_ips:
                     ip_buckets.pop(ip, None)
 
-        response: Response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
-        return response
+        return _secure(await call_next(request))
 
     @app.get("/api/v1/health")
     async def get_health():

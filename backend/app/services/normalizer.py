@@ -85,7 +85,8 @@ def _validate_position(pos: object) -> list[float]:
         raise ValueError(f"Invalid longitude {lon}: must be between -180 and 180")
     if math.isnan(lat) or math.isinf(lat) or lat < -90.0 or lat > 90.0:
         raise ValueError(f"Invalid latitude {lat}: must be between -90 and 90")
-    return [lon, lat]
+    # EONET sends 10+ decimals; 5 (about 1 m) keeps large flood polygons under response limits
+    return [round(lon, 5), round(lat, 5)]
 
 
 def validate_geojson_geometry(geom: dict) -> dict:
