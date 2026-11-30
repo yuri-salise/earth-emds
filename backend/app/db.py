@@ -2174,8 +2174,9 @@ class Database:
                     """
                     SELECT provider, started_at, ended_at, outcome, records_processed, error_class
                     FROM sync_run
+                    WHERE id IN (SELECT id FROM sync_run ORDER BY id DESC LIMIT 10)
+                       OR id IN (SELECT MAX(id) FROM sync_run GROUP BY provider)
                     ORDER BY id DESC
-                    LIMIT 15
                     """
                 )
                 sync_rows = [
@@ -2206,8 +2207,9 @@ class Database:
                     """
                     SELECT provider, started_at, ended_at, outcome, records_processed, error_class
                     FROM sync_run
+                    WHERE id IN (SELECT id FROM sync_run ORDER BY id DESC LIMIT 10)
+                       OR id IN (SELECT MAX(id) FROM sync_run GROUP BY provider)
                     ORDER BY id DESC
-                    LIMIT 15
                     """
                 ).fetchall()
                 sync_rows = [dict(r) for r in raw_syncs]

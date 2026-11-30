@@ -211,6 +211,13 @@ class TestApiIntegrationAndSecurity:
         assert sync_resp.json()["status"] == "completed"
         assert len(asked) == 20 and "Left the feed" not in asked
 
+        # A daily provider run stays visible after many newer runs of the others
+        for _ in range(20):
+            test_db.log_sync_run("eonet", "2099-01-01T00:00:00Z", "success", 1, None)
+        health = client.get("/api/v1/health").json()
+        assert health["providers"]["rest_countries"]["outcome"] != "unknown"
+        assert len(health["sync_runs"]) == 10
+
     def test_idempotent_upserts_preserve_observation_history(self, test_db):
         event_payload = {
             "id": "EONET_IDEMPOTENT_01",
